@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.13.6](https://github.com/solisoft/soli-proxy/compare/v1.13.5...v1.13.6) (2026-11-28)
+
+### Security
+
+* **deps: dependencies with RustSec advisories are bumped.** `rustls` 0.23.46, `rustls-webpki`
+  0.103.17, `webpki-roots` / `webpki-root-certs` 1.0.12, `zstd` 0.13.6 (zstd-sys 2.2), `url` 2.5.9 —
+  the TLS stack and the compression the proxy runs on every connection. Semver-compatible
+  `cargo update -p`, no code change. A daily GitHub Action (`.github/workflows/audit.yml`) now runs
+  `cargo audit --deny warnings` on the lockfile and opens an issue when it fails.
+
 ## [1.13.5](https://github.com/solisoft/soli-proxy/compare/v1.13.4...v1.13.5) (2026-11-23)
 
 ### Bug Fixes
