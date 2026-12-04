@@ -833,7 +833,7 @@ mod tests {
         let cert = rcgen::Certificate::from_params(params).unwrap();
         let cert_pem = cert.serialize_pem().unwrap();
         let key_pem = cert.serialize_private_key_pem();
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let ck = certified_key_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
         let arc = Arc::new(ck);
         resolver.set_wildcard_cert("solisoft.test", arc.clone());
