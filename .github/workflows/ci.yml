@@ -78,9 +78,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config
 
+      # Pinned, unlike the other jobs: what counts as a line of code moves
+      # with the compiler. The same tests measured 93.9% under 1.98.1 and
+      # 92.8% under 1.100.1, with no change to the code. On stable the floor
+      # would drift with each release. Move the pin and the floor together.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
@@ -88,11 +93,9 @@ jobs:
 
       # Line coverage of the proxy core. The TUI, the two helper binaries and
       # main.rs (startup wiring) are left out: they are exercised by hand,
-      # not by tests. The floor sits a little under the measured value
-      # (93.9% on 2026-12-04) so environment-dependent skips do not fail it;
-      # raise it as coverage grows.
-      # The lcov report is kept as an artifact: it shows which lines CI left
-      # uncovered.
+      # not by tests. The floor sits under the measured value (92.79% with
+      # 1.100.1 on 2026-12-04); raise it as coverage grows. The lcov report
+      # is kept as an artifact: it shows which lines CI left uncovered.
       - name: Coverage
         env:
           IGNORE: 'src/(tui|bin)/|src/main\.rs'
