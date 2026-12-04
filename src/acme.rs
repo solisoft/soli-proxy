@@ -606,11 +606,20 @@ fn cert_contains_domain(cert_pem: &[u8], domain: &str) -> bool {
                                 }
                             }
                         }
-                        GeneralName::IPAddress(ip) => {
-                            if let Ok(ip_str) = std::str::from_utf8(ip) {
-                                if domain == ip_str || "127.0.0.1" == domain {
-                                    return true;
-                                }
+                        // An IP SAN is the address's raw bytes (4 or 16), not
+                        // text: compare addresses. Read as UTF-8 it matched
+                        // nothing but loopback, and a "127.0.0.1" special case
+                        // then let any IP certificate load for 127.0.0.1.
+                        GeneralName::IPAddress(bytes) => {
+                            let san = match bytes.len() {
+                                4 => <[u8; 4]>::try_from(*bytes).ok().map(std::net::IpAddr::from),
+                                16 => <[u8; 16]>::try_from(*bytes)
+                                    .ok()
+                                    .map(std::net::IpAddr::from),
+                                _ => None,
+                            };
+                            if san.is_some() && san == domain.parse::<std::net::IpAddr>().ok() {
+                                return true;
                             }
                         }
                         _ => {}
@@ -1178,6 +1187,28 @@ mod tests {
         let (cert, key) = self_signed(&["127.0.0.1"], None);
         write_pair(dir.path(), "127.0.0.1", &cert, &key);
         assert!(load_certificate(dir.path(), "127.0.0.1").unwrap().is_some());
+    }
+
+    /// An IP certificate loads under its own address and no other: IP SANs
+    /// are compared as addresses. They used to be compared as text, so a
+    /// certificate for 10.0.0.1 never loaded, and any IP certificate whose
+    /// bytes were valid UTF-8 loaded for 127.0.0.1.
+    #[test]
+    fn ip_sans_match_by_address() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = self_signed(&["10.0.0.1"], None);
+        write_pair(dir.path(), "10.0.0.1", &cert, &key);
+        write_pair(dir.path(), "127.0.0.1", &cert, &key);
+        assert!(load_certificate(dir.path(), "10.0.0.1").unwrap().is_some());
+        assert!(load_certificate(dir.path(), "127.0.0.1").unwrap().is_none());
+
+        let (cert, _) = self_signed(&["2001:db8::5", "a.test"], None);
+        assert!(cert_contains_domain(cert.as_bytes(), "2001:db8::5"));
+        assert!(cert_contains_domain(cert.as_bytes(), "2001:DB8:0::5"));
+        assert!(!cert_contains_domain(cert.as_bytes(), "2001:db8::6"));
+        assert!(!cert_contains_domain(cert.as_bytes(), "127.0.0.1"));
+        assert!(cert_contains_domain(cert.as_bytes(), "a.test"));
     }
 
     /// Unparseable files on disk are an error, so the caller can log it,
