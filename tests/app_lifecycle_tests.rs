@@ -685,6 +685,60 @@ async fn a_request_for_a_sleeping_app_starts_it() {
     manager.stop_all().await;
 }
 
+/// At first boot the ports of apps left asleep are reclaimed from processes
+/// this proxy spawned — but never from a process a wake started. An app a
+/// request woke meanwhile, or is waking (its deploy mark is held), keeps its
+/// process; only one still asleep with a leftover process loses it.
+/// `discover_apps_inner` reclaimed regardless, killing a woken app under the
+/// request that woke it.
+#[tokio::test]
+async fn reclaiming_sleeping_slots_spares_a_woken_app() {
+    if !have_python() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let install = Install::new();
+    let name = "reclaim.lifecycle.test";
+    install.site(name, PYTHON_APP, "idle_timeout = 600\n");
+    let manager = install.manager();
+    manager.discover_apps_readonly().await.unwrap();
+    manager.put_to_sleep(name).await.unwrap();
+    let names = vec![name.to_string()];
+
+    // Woken by a request: no longer asleep.
+    assert!(manager.wake_if_asleep(name).await);
+    let port = app(&manager, name).await.blue.port;
+    manager.reclaim_sleeping_slots(&names).await;
+    assert!(port_open(port), "the woken app's process was killed");
+    assert!(live_pid(&app(&manager, name).await).is_some());
+
+    // Asleep again, with a process of ours on its port (a leftover).
+    manager.put_to_sleep(name).await.unwrap();
+    assert!(eventually(Duration::from_secs(5), || async { !port_open(port) }).await);
+    let leftover = app(&manager, name).await;
+    manager
+        .deployment_manager
+        .start_instance(&leftover, "blue")
+        .await
+        .unwrap();
+    assert!(eventually(Duration::from_secs(5), || async { port_open(port) }).await);
+
+    // A wake holds the deploy mark: the process is its own, left alone, and
+    // the mark is still the wake's afterwards.
+    assert!(manager.deployment_manager.mark_deploying(name));
+    manager.reclaim_sleeping_slots(&names).await;
+    assert!(port_open(port), "a waking app's process was killed");
+    assert!(manager.deployment_manager.is_deploying(name));
+    manager.deployment_manager.unmark_deploying(name);
+
+    // Still asleep and nobody waking it: the leftover is reclaimed, and the
+    // mark taken for it released.
+    manager.reclaim_sleeping_slots(&names).await;
+    assert!(eventually(Duration::from_secs(5), || async { !port_open(port) }).await);
+    assert!(!manager.deployment_manager.is_deploying(name));
+    manager.stop_all().await;
+}
+
 /// A site found by a running discovery is started at once when it does not
 /// sleep; a site whose directory goes away leaves the apps map but its
 /// process is not stopped (moving a directory must not take a site down).

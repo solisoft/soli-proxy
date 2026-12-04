@@ -2642,23 +2642,7 @@ impl AppManager {
         if auto_start {
             let manager = self.clone();
             tokio::spawn(async move {
-                // A sleeping app's slots may still be held by a process a
-                // previous proxy spawned and could not adopt: free them now
-                // rather than on the first request, which would wait for it.
-                for app_name in &left_asleep {
-                    if let Some(app) = manager.get_app(app_name).await {
-                        for (slot_name, port) in
-                            [("blue", app.blue.port), ("green", app.green.port)]
-                        {
-                            if is_port_in_use(port).await {
-                                manager
-                                    .deployment_manager
-                                    .reclaim_port(&app, slot_name, port)
-                                    .await;
-                            }
-                        }
-                    }
-                }
+                manager.reclaim_sleeping_slots(&left_asleep).await;
                 let mut handles = Vec::new();
                 for app_name in apps_to_start {
                     let mgr = manager.clone();
@@ -4178,6 +4162,40 @@ impl AppManager {
     }
 
     /// Whether the reaper has stopped `app_name` for inactivity.
+    /// Free the ports of apps left asleep at boot. A sleeping app's slots may
+    /// still be held by a process a previous proxy spawned and could not
+    /// adopt: freeing them now spares the first request the wait.
+    ///
+    /// A request may have woken the app since: the process on its port is
+    /// then the wake's own, and reclaiming would kill it under the request.
+    /// So each app's deploy mark is held while it is reclaimed — a wake takes
+    /// it before leaving the asleep set, so with the mark held and the app
+    /// still asleep no wake is running, and none can start (it waits for the
+    /// mark). An app whose mark is taken, or that is awake, is skipped.
+    pub async fn reclaim_sleeping_slots(&self, app_names: &[String]) {
+        for app_name in app_names {
+            if !self.deployment_manager.mark_deploying(app_name) {
+                continue;
+            }
+            let dm = self.deployment_manager.clone();
+            let marked = app_name.clone();
+            let _unmark = scopeguard::guard((), move |_| dm.unmark_deploying(&marked));
+            if !self.is_asleep(app_name) {
+                continue;
+            }
+            let Some(app) = self.get_app(app_name).await else {
+                continue;
+            };
+            for (slot_name, port) in [("blue", app.blue.port), ("green", app.green.port)] {
+                if is_port_in_use(port).await {
+                    self.deployment_manager
+                        .reclaim_port(&app, slot_name, port)
+                        .await;
+                }
+            }
+        }
+    }
+
     pub fn is_asleep(&self, app_name: &str) -> bool {
         self.asleep.lock().contains(app_name)
     }
