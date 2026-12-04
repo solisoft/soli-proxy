@@ -1381,13 +1381,11 @@ async fn reload_reports_a_broken_config_and_keeps_the_running_one() {
     );
 }
 
-/// A request body over the admin API's 1 MiB cap is never applied.
-///
-/// (It should be a 413; see the report: `read_body` matches on an error
-/// message http-body-util does not produce, so the body is read as empty and
-/// the handler answers 400.)
+/// A request body over the admin API's 1 MiB cap is refused with 413 and
+/// never applied. It used to be read as an empty body (the size check looked
+/// for an error message http-body-util does not produce) and answered 400.
 #[tokio::test]
-async fn an_oversized_body_is_not_applied() {
+async fn an_oversized_body_is_refused_with_413() {
     let admin = start(Opts {
         conf: "default -> http://localhost:3000\n",
         ..Default::default()
@@ -1398,7 +1396,7 @@ async fn an_oversized_body_is_not_applied() {
     let (status, _) = admin
         .call("POST", "/api/v1/routes", Some(&big.to_string()))
         .await;
-    assert!((400..500).contains(&status), "{status}");
+    assert_eq!(status, 413);
     assert_eq!(
         admin.data("/api/v1/routes").await.as_array().unwrap().len(),
         1

@@ -610,18 +610,18 @@ async fn handle_admin_request(
         (Method::GET, "/api/v1/bots") => bots::get(&state),
         (Method::POST, "/api/v1/bots/traps") => match read_body(req).await {
             Ok(body) => bots::add_trap(&state, &body),
-            Err(e) => error_response(413, e),
+            Err(resp) => resp,
         },
         (Method::DELETE, "/api/v1/bots/traps") => match read_body(req).await {
             Ok(body) => bots::remove_trap(&state, &body),
-            Err(e) => error_response(413, e),
+            Err(resp) => resp,
         },
         (Method::DELETE, p) if p.starts_with("/api/v1/bots/bans/") => {
             bots::unban(&state, &p["/api/v1/bots/bans/".len()..])
         }
         (Method::PUT, "/api/v1/maintenance") => match read_body(req).await {
             Ok(body) => maintenance::put_global(&state, &body),
-            Err(e) => error_response(413, e),
+            Err(resp) => resp,
         },
 
         // App management endpoints
@@ -631,17 +631,17 @@ async fn handle_admin_request(
         (Method::GET, "/api/v1/routing-table") => handlers::get_routing_table(&state).await,
         (Method::PUT, "/api/v1/routing-table") => match read_body(req).await {
             Ok(body) => handlers::put_routing_table(&state, &body).await,
-            Err(e) => error_response(400, e),
+            Err(resp) => resp,
         },
         (Method::GET, "/api/v1/acme-challenges") => handlers::get_acme_challenges(&state).await,
         (Method::PUT, "/api/v1/acme-challenges") => match read_body(req).await {
             Ok(body) => handlers::put_acme_challenges(&state, &body).await,
-            Err(e) => error_response(400, e),
+            Err(resp) => resp,
         },
         (Method::POST, "/api/v1/apps/stop-all") => ops::post_stop_all_apps(&state).await,
         (Method::POST, "/api/v1/config/validate") => match read_body(req).await {
             Ok(body) => ops::post_config_validate(&state, body).await,
-            Err(e) => return Ok(error_response(413, e)),
+            Err(resp) => return Ok(resp),
         },
         (_, p) if p.starts_with("/api/v1/apps/") => {
             let app_name = p.strip_prefix("/api/v1/apps/").unwrap_or("");
@@ -655,7 +655,7 @@ async fn handle_admin_request(
                 } else {
                     let body = match read_body(req).await {
                         Ok(b) => b,
-                        Err(e) => return Ok(error_response(413, e)),
+                        Err(resp) => return Ok(resp),
                     };
                     handlers::post_app_alias(&state, &name, &body).await
                 }
@@ -676,7 +676,7 @@ async fn handle_admin_request(
                 } else {
                     match read_body(req).await {
                         Ok(body) => maintenance::put_app(&state, &name, &body).await,
-                        Err(e) => error_response(413, e),
+                        Err(resp) => resp,
                     }
                 }
             } else if method == Method::GET && !app_name.is_empty() && !app_name.contains('/') {
@@ -739,21 +739,21 @@ async fn handle_admin_request(
         (Method::POST, "/api/v1/routes") => {
             let body = match read_body(req).await {
                 Ok(b) => b,
-                Err(e) => return Ok(error_response(413, e)),
+                Err(resp) => return Ok(resp),
             };
             handlers::post_route(&state, &body)
         }
         (Method::PUT, "/api/v1/config") => {
             let body = match read_body(req).await {
                 Ok(b) => b,
-                Err(e) => return Ok(error_response(413, e)),
+                Err(resp) => return Ok(resp),
             };
             handlers::put_config(&state, &body)
         }
         (Method::PUT, "/api/v1/settings") => {
             let body = match read_body(req).await {
                 Ok(b) => b,
-                Err(e) => return Ok(error_response(413, e)),
+                Err(resp) => return Ok(resp),
             };
             handlers::put_settings(&state, &body)
         }
@@ -767,7 +767,7 @@ async fn handle_admin_request(
             Some(idx) => {
                 let body = match read_body(req).await {
                     Ok(b) => b,
-                    Err(e) => return Ok(error_response(413, e)),
+                    Err(resp) => return Ok(resp),
                 };
                 handlers::put_route(&state, idx, &body)
             }
@@ -786,7 +786,7 @@ async fn handle_admin_request(
         (Method::POST, "/api/v1/hash-password") => {
             let body = match read_body(req).await {
                 Ok(b) => b,
-                Err(e) => return Ok(error_response(413, e)),
+                Err(resp) => return Ok(resp),
             };
             handlers::post_hash_password(&state, &body).await
         }
@@ -1158,13 +1158,19 @@ async fn proxy_websocket_to_admin_app(
 
 const MAX_ADMIN_REQUEST_BODY_SIZE: usize = 1024 * 1024; // 1MB
 
-async fn read_body(req: Request<Incoming>) -> Result<String, &'static str> {
+/// The request body, at most `MAX_ADMIN_REQUEST_BODY_SIZE` bytes; otherwise
+/// the response to give: 413 over the limit, 400 when the body could not be
+/// read (the client broke off its upload). A body that failed to arrive
+/// must never reach a handler as an empty one.
+async fn read_body(req: Request<Incoming>) -> Result<String, Response<BoxBody>> {
     let body = req.into_body();
     let limited = http_body_util::Limited::new(body, MAX_ADMIN_REQUEST_BODY_SIZE);
     match limited.collect().await {
         Ok(collected) => Ok(String::from_utf8_lossy(&collected.to_bytes()).to_string()),
-        Err(e) if e.to_string().contains("body size limit") => Err("413 Payload Too Large"),
-        Err(_) => Ok(String::new()),
+        Err(e) if crate::pool::is_body_limit_error(&*e) => {
+            Err(error_response(413, "Payload Too Large"))
+        }
+        Err(_) => Err(error_response(400, "Could not read the request body")),
     }
 }
 
