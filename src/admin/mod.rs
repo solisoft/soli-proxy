@@ -1534,6 +1534,40 @@ mod tests {
         assert_eq!(failures.blocked_for(ip, later), None, "the count restarted");
     }
 
+    /// The failure table is bounded: at capacity, expired entries are swept
+    /// first, and when every entry is still live the table is forgotten
+    /// rather than grown — a flood of addresses cannot exhaust memory.
+    #[test]
+    fn the_failure_table_is_bounded_by_sweeping_then_forgetting() {
+        let failures = AuthFailures {
+            by_ip: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        };
+        let nth = |i: usize| std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i as u32));
+        let t0 = Instant::now();
+        for i in 0..AUTH_FAILURE_CAPACITY {
+            failures.record(nth(i), t0);
+        }
+        assert_eq!(failures.by_ip.lock().len(), AUTH_FAILURE_CAPACITY);
+        let newcomer: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        failures.record(newcomer, t0);
+        assert_eq!(
+            failures.by_ip.lock().len(),
+            1,
+            "all live: forgotten, then the newcomer counted"
+        );
+
+        failures.by_ip.lock().clear();
+        for i in 0..AUTH_FAILURE_CAPACITY - 1 {
+            failures.record(nth(i), t0);
+        }
+        let recent: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        failures.record(recent, t0 + AUTH_FAILURE_WINDOW / 2);
+        failures.record(newcomer, t0 + AUTH_FAILURE_WINDOW);
+        let by_ip = failures.by_ip.lock();
+        assert_eq!(by_ip.len(), 2, "the expired entries were swept");
+        assert!(by_ip.contains_key(&recent) && by_ip.contains_key(&newcomer));
+    }
+
     #[test]
     fn basic_auth_mutation_without_x_requested_with_is_cross_site() {
         // Exactly what a hostile page's text/plain form post looks like:
