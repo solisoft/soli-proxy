@@ -97,3 +97,18 @@ jobs:
           else
             gh issue create --title "$title" --body-file body.md
           fi
+
+      # A clean audit closes the issue the failing ones opened: it stays open
+      # only while there is something in it to fix.
+      - name: Close the audit issue
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="cargo audit: advisories in the dependency tree"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ -n "$number" ]; then
+            gh issue close "$number" --reason completed \
+              --comment "The audit passed on $(date -u +%Y-%m-%d) at ${GITHUB_SHA::7} ([run]($RUN_URL))."
+          fi
