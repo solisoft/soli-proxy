@@ -91,11 +91,23 @@ jobs:
       # not by tests. The floor sits a little under the measured value
       # (93.9% on 2026-12-04) so environment-dependent skips do not fail it;
       # raise it as coverage grows.
+      # The lcov report is kept as an artifact: it shows which lines CI left
+      # uncovered.
       - name: Coverage
-        run: >
-          cargo llvm-cov --summary-only
-          --ignore-filename-regex 'src/(tui|bin)/|src/main\.rs'
-          --fail-under-lines 92
+        env:
+          IGNORE: 'src/(tui|bin)/|src/main\.rs'
+        run: |
+          cargo llvm-cov --no-report
+          cargo llvm-cov report --lcov --output-path lcov.info --ignore-filename-regex "$IGNORE"
+          cargo llvm-cov report --summary-only --ignore-filename-regex "$IGNORE" --fail-under-lines 92
+
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: ignore
 
   fmt:
     runs-on: ubuntu-latest
