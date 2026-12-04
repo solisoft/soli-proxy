@@ -412,6 +412,19 @@ pub struct BanInfo {
     pub reason: String,
 }
 
+/// The run-time trap list could not be saved: the server's fault, not the
+/// request's (the admin API answers 500 for it, 400 for a bad pattern).
+#[derive(Debug)]
+pub struct TrapSaveError(String);
+
+impl std::fmt::Display for TrapSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TrapSaveError {}
+
 /// Runtime state: bans, 404 counts and counters. Shared by every clone of
 /// the `ConfigManager`, and kept across reloads.
 #[derive(Default)]
@@ -489,8 +502,12 @@ impl Bots {
         if traps.len() >= MAX_CUSTOM_TRAPS {
             anyhow::bail!("already {MAX_CUSTOM_TRAPS} trap paths; remove some first");
         }
-        traps.push(pattern.to_string());
-        self.save_traps(&traps)?;
+        // Saved first, published after: a trap the caller is told was not
+        // added must not be live.
+        let mut next = traps.clone();
+        next.push(pattern.to_string());
+        self.save_traps(&next)?;
+        *traps = next;
         tracing::info!("bots: trap path {} added", pattern);
         Ok(true)
     }
@@ -498,12 +515,18 @@ impl Bots {
     /// Remove a trap added at run time. Whether it was there.
     pub fn remove_trap(&self, pattern: &str) -> anyhow::Result<bool> {
         let mut traps = self.custom_traps.lock();
-        let before = traps.len();
-        traps.retain(|t| t != pattern.trim());
-        if traps.len() == before {
+        let next: Vec<String> = traps
+            .iter()
+            .filter(|t| *t != pattern.trim())
+            .cloned()
+            .collect();
+        if next.len() == traps.len() {
             return Ok(false);
         }
-        self.save_traps(&traps)?;
+        // Saved first, published after: a trap the caller is told was not
+        // removed must still be live.
+        self.save_traps(&next)?;
+        *traps = next;
         tracing::info!("bots: trap path {} removed", pattern.trim());
         Ok(true)
     }
@@ -513,11 +536,22 @@ impl Bots {
             return Ok(());
         };
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                anyhow::Error::new(TrapSaveError(format!(
+                    "cannot create {}: {}",
+                    dir.display(),
+                    e
+                )))
+            })?;
         }
         let json = serde_json::to_vec_pretty(traps)?;
-        crate::config::write_atomic(&path, &json)
-            .map_err(|e| anyhow::anyhow!("cannot write {}: {}", path.display(), e))
+        crate::config::write_atomic(&path, &json).map_err(|e| {
+            anyhow::Error::new(TrapSaveError(format!(
+                "cannot write {}: {}",
+                path.display(),
+                e
+            )))
+        })
     }
 
     fn is_custom_trap(&self, path: &str) -> bool {
@@ -1099,6 +1133,30 @@ trap_paths = ["*.php", "*/.git/*"]"#,
         let again = Bots::default();
         again.persist_traps_to(&file).unwrap();
         assert!(again.custom_traps().is_empty());
+    }
+
+    /// A trap list that cannot be saved is left as it was: a trap reported
+    /// as not added is not live, one reported as not removed still is, and
+    /// the error says it is a save failure.
+    #[test]
+    fn a_failed_save_changes_no_trap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("run/bots_traps.json");
+        let bots = Bots::default();
+        bots.persist_traps_to(&file).unwrap();
+        assert!(bots.add_trap("/kept").unwrap());
+        std::fs::remove_dir_all(dir.path().join("run")).unwrap();
+        std::fs::write(dir.path().join("run"), "not a directory").unwrap();
+
+        let err = bots.add_trap("/new").unwrap_err();
+        assert!(err.is::<TrapSaveError>(), "{err:#}");
+        let err = bots.remove_trap("/kept").unwrap_err();
+        assert!(err.is::<TrapSaveError>(), "{err:#}");
+        assert_eq!(bots.custom_traps(), vec!["/kept".to_string()]);
+        assert!(bots.is_custom_trap("/kept"));
+        assert!(!bots.is_custom_trap("/new"));
+        // A bad pattern is not a save failure.
+        assert!(!bots.add_trap("no slash").unwrap_err().is::<TrapSaveError>());
     }
 
     /// A site migrated from WordPress gets real requests for its old paths —

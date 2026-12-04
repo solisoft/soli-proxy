@@ -1198,7 +1198,8 @@ async fn bots_bans_and_runtime_traps_are_managed() {
         serde_json::from_str(&std::fs::read_to_string(&traps_file).unwrap()).unwrap();
     assert!(saved.is_empty());
 
-    // A traps file that can no longer be written: removing is a 500.
+    // A traps file that can no longer be written: removing or adding is a
+    // 500, and changes nothing.
     let (status, _) = admin
         .call("POST", "/api/v1/bots/traps", Some(r#"{"pattern":"/x"}"#))
         .await;
@@ -1210,6 +1211,18 @@ async fn bots_bans_and_runtime_traps_are_managed() {
         .await;
     assert_eq!(status, 500);
     assert!(!err(&body).is_empty(), "{body}");
+    assert_eq!(
+        admin.data("/api/v1/bots").await["custom_traps"],
+        json!(["/x"])
+    );
+    let (status, _) = admin
+        .call("POST", "/api/v1/bots/traps", Some(r#"{"pattern":"/y"}"#))
+        .await;
+    assert_eq!(status, 500);
+    assert_eq!(
+        admin.data("/api/v1/bots").await["custom_traps"],
+        json!(["/x"])
+    );
 }
 
 /// The policy part of `GET /bots` is the configured `[bots]` section.

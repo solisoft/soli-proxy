@@ -74,6 +74,10 @@ pub fn add_trap(state: &Arc<AdminState>, body: &str) -> Response<BoxBody> {
             "added": added,
             "traps_on": state.config_manager.get_config().bots.traps,
         })),
+        // The list could not be saved (nothing changed): not the request's fault.
+        Err(e) if e.is::<crate::response::bots::TrapSaveError>() => {
+            error_response(500, &format!("{e:#}"))
+        }
         Err(e) => error_response(400, &format!("{e:#}")),
     }
 }
