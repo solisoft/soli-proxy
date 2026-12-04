@@ -1774,6 +1774,8 @@ type Seen = Arc<Mutex<Vec<String>>>;
 
 /// A fake `_admin` app on `listener`:
 /// - `/cable-reject`: refuses the WebSocket upgrade with a 403;
+/// - `/cable-busy`: refuses it with a 429 whose head holds "101" (its
+///   `Content-Length`) and a `Retry-After`;
 /// - `/cable...`: accepts it (`Sec-WebSocket-Accept: test-accept`, the
 ///   client's protocol echoed), sends `HELLO` right behind the 101, then
 ///   echoes bytes;
@@ -1795,7 +1797,14 @@ fn spawn_ui_backend(listener: TcpListener, seen: Seen) -> tokio::task::JoinHandl
                 let request = format!("{head}{}", String::from_utf8_lossy(&body));
                 seen.lock().unwrap().push(request.clone());
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-                if path.starts_with("/cable-reject") {
+                if path.starts_with("/cable-busy") {
+                    let body = "x".repeat(101);
+                    let out = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\n\
+                         Content-Length: 101\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                } else if path.starts_with("/cable-reject") {
                     let _ = sock
                         .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                         .await;
@@ -1975,7 +1984,9 @@ async fn ws_upgrade(admin: &Admin, path: &str) -> (TcpStream, String, Vec<u8>) {
 /// right behind it, then traffic flows both ways. The handshake the app sees
 /// carries the client's key and its own headers, minus the credential,
 /// `Connection`-listed and client-supplied forwarding headers. A refused
-/// upgrade, or an app that is gone, is a 502.
+/// upgrade keeps the app's status (and `Retry-After`) — only its status
+/// line decides, so a refusal with "101" elsewhere in its head is no
+/// upgrade — and an app that is gone is a 502.
 #[tokio::test]
 async fn ui_websockets_are_tunnelled_to_the_admin_app() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2039,7 +2050,13 @@ async fn ui_websockets_are_tunnelled_to_the_admin_app() {
     );
 
     let (_sock, head, _) = ws_upgrade(&admin, "/cable-reject").await;
-    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let (_sock, head, _) = ws_upgrade(&admin, "/cable-busy").await;
+    assert!(head.starts_with("HTTP/1.1 429"), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after: 7"),
+        "{head}"
+    );
 
     backend.abort();
     let _ = backend.await;

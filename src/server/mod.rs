@@ -4391,11 +4391,7 @@ async fn handle_websocket_request(
     };
 
     let response_str = String::from_utf8_lossy(&response_buf[..n]);
-    let status_ok = response_str
-        .lines()
-        .next()
-        .map(|l| l.starts_with("HTTP/1.1 101") || l.starts_with("HTTP/1.0 101"))
-        .unwrap_or(false);
+    let status_ok = ws_upgrade_accepted(&response_str);
     if let Some(key) = &breaker_key {
         // The backend answered: alive, unless its answer is a failure status.
         let status = response_str
@@ -4543,6 +4539,16 @@ pub(crate) fn ws_upgrade_response_headers(
         }
     }
     Some((accept_key, resp_protocol))
+}
+
+/// Whether a backend's answer to a WebSocket upgrade accepts it: its status
+/// line is a 101. Only the status line counts — "101" elsewhere (a
+/// `Content-Length: 101`, a date) is not an acceptance.
+pub(crate) fn ws_upgrade_accepted(response_str: &str) -> bool {
+    response_str
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("HTTP/1.1 101") || l.starts_with("HTTP/1.0 101"))
 }
 
 /// The client's answer to a backend that refused a WebSocket upgrade: the

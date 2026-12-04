@@ -1067,12 +1067,15 @@ async fn proxy_websocket_to_admin_app(
     };
 
     let response_str = String::from_utf8_lossy(&response_buf[..n]);
-    if !response_str.contains("101") {
+    // The status line decides, as on the proxy path: "101" anywhere else in
+    // a refusal (a `Content-Length: 101`) is not an acceptance. A refusal
+    // keeps the backend's status, as the proxy's does.
+    if !crate::server::ws_upgrade_accepted(&response_str) {
         tracing::error!(
             "Backend rejected WebSocket upgrade: {}",
             response_str.lines().next().unwrap_or("")
         );
-        return error_response(502, "Backend rejected WebSocket upgrade");
+        return crate::server::ws_upgrade_refusal(&response_str);
     }
 
     // Extract headers from backend 101 response to forward to client
