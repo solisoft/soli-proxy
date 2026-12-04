@@ -6883,4 +6883,474 @@ health_check = "/status"
         // ...and is not skipped under a different configured name.
         assert!(!affected_app_names(&sites_dir, &paths, "restart.txt").is_empty());
     }
+
+    // --- process lookup, probing and state ---
+
+    /// The PID behind a listening port is found both through `ss` and by
+    /// the `/proc/net/tcp` inode scan; a port nobody listens on has none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pid_listening_on_a_port_is_this_process() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        assert_eq!(find_pid_by_proc_net(port), Some(me));
+        assert_eq!(find_pid_by_port(port), Some(me));
+        drop(listener);
+        assert_eq!(find_pid_by_proc_net(port), None);
+    }
+
+    /// `run/app_state.json` restores the live slot of the apps it names and
+    /// ignores the ones this proxy does not know and values that are not
+    /// slot names.
+    #[test]
+    fn app_state_restores_the_live_slot_of_known_apps() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut apps = HashMap::new();
+        for name in ["a.example.com", "b.example.com"] {
+            let path = site_with_app_infos(temp_dir.path(), name, "");
+            apps.insert(
+                name.to_string(),
+                AppInfo::from_path(&path, false, false).unwrap(),
+            );
+        }
+        let state: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{"a.example.com": "green", "b.example.com": 7, "ghost.example.com": "green"}"#,
+        )
+        .unwrap();
+        apply_app_state(&mut apps, &state);
+        assert_eq!(apps["a.example.com"].current_slot, "green");
+        assert_eq!(apps["b.example.com"].current_slot, "blue");
+        assert_eq!(apps.len(), 2, "no entry made up for an unknown app");
+    }
+
+    /// Probing (the TUI's view of a daemon it did not start): a slot whose
+    /// port answers is running, with the PID listening on it, and becomes
+    /// routable; one whose port is closed is stopped. `refresh_pids` drops a
+    /// PID that no longer exists and finds the listener again.
+    #[tokio::test]
+    async fn probing_marks_the_slots_that_answer() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "probe.example.com";
+        site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\ndomain = \"{name}\"\n"),
+        );
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = listener.local_addr().unwrap().port();
+        let down = portpicker::pick_unused_port().unwrap();
+        let me = std::process::id();
+        {
+            let mut apps = manager.apps.lock().await;
+            let app = apps.get_mut(name).unwrap();
+            app.blue.port = up;
+            app.green.port = down;
+            app.green.pid = Some(4_000_000);
+            app.green.status = InstanceStatus::Running;
+        }
+
+        let m = manager.clone();
+        tokio::task::spawn_blocking(move || m.probe_running_apps())
+            .await
+            .unwrap();
+        let app = manager.get_app(name).await.unwrap();
+        assert_eq!(app.blue.status, InstanceStatus::Running);
+        assert_eq!(app.blue.pid, Some(me));
+        assert_eq!(app.green.status, InstanceStatus::Stopped);
+        assert_eq!(app.green.pid, None);
+        let routed = manager.resolve_app_request(name, &|_| true).await.unwrap();
+        assert_eq!(routed.target.url.port(), Some(up));
+
+        // A PID that is gone is dropped and the listener found again; a slot
+        // believed running with nothing on its port is stopped.
+        {
+            let mut apps = manager.apps.lock().await;
+            let app = apps.get_mut(name).unwrap();
+            app.blue.pid = Some(4_000_000);
+            app.green.status = InstanceStatus::Running;
+        }
+        let m = manager.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            m.refresh_pids();
+            m.list_apps_sync()
+        })
+        .await
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].blue.pid, Some(me));
+        assert_eq!(listed[0].green.status, InstanceStatus::Stopped);
+        drop(listener);
+    }
+
+    /// Per-app system metrics cover each slot with a live PID, and only
+    /// those; `running_pids` lists them by app.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn system_metrics_cover_the_slots_with_a_process() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "metrics.example.com";
+        site_with_app_infos(&sites, name, &format!("name = \"{name}\"\n"));
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+        let me = std::process::id();
+        manager.apps.lock().await.get_mut(name).unwrap().blue.pid = Some(me);
+
+        let metrics = AppMetrics::new();
+        let report = manager.get_system_metrics(&metrics).await;
+        let slots = report[name].as_object().unwrap();
+        assert!(slots.contains_key("blue"));
+        assert!(!slots.contains_key("green"));
+        assert!(slots["blue"]["memory_rss_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(manager.running_pids().await[name], vec![me]);
+    }
+
+    /// `allocate_ports` hands an app two distinct ports from the configured
+    /// range, the same two on every call, and remembers whose they are.
+    #[tokio::test]
+    async fn allocated_ports_are_stable_and_attributed() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let manager = test_manager(&temp_dir, &sites);
+        let (blue, green) = manager.allocate_ports("ports.example.com").await.unwrap();
+        assert_ne!(blue, green);
+        let (start, end) = manager.port_range;
+        assert!((start..=end).contains(&blue) && (start..=end).contains(&green));
+        assert_eq!(
+            manager.allocate_ports("ports.example.com").await.unwrap(),
+            (blue, green)
+        );
+        assert_eq!(
+            manager.get_app_name(green).await.as_deref(),
+            Some("ports.example.com")
+        );
+        assert_eq!(manager.get_app_name(1).await, None);
+    }
+
+    // --- wake, failover, triggers ---
+
+    /// `wake` refuses an unknown app, reports an app that is neither asleep
+    /// nor running (a wake that already failed) instead of deploying it
+    /// again, clears the flag of an asleep app that is in fact running, and
+    /// returns the deploy's error when the start fails.
+    #[tokio::test]
+    async fn wake_reports_what_it_cannot_do() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        for name in ["up.example.com", "down.example.com"] {
+            site_with_app_infos(
+                &sites,
+                name,
+                &format!("name = \"{name}\"\ndomain = \"{name}\"\n"),
+            );
+        }
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+
+        let err = manager.wake("nope.example.com").await.unwrap_err();
+        assert!(err.to_string().contains("App not found"), "{err}");
+
+        let err = manager.wake("down.example.com").await.unwrap_err();
+        assert!(err.to_string().contains("did not come up"), "{err}");
+        assert!(!manager.is_quarantined("down.example.com"), "no deploy ran");
+
+        mark_running(&manager, "up.example.com").await;
+        manager.asleep.lock().insert("up.example.com".into());
+        manager.wake("up.example.com").await.unwrap();
+        assert!(!manager.is_asleep("up.example.com"));
+
+        // Asleep, not running, nothing to start it with.
+        manager.asleep.lock().insert("down.example.com".into());
+        assert!(!manager.wake_if_asleep("down.example.com").await);
+        assert!(!manager.is_asleep("down.example.com"));
+        assert!(!manager.is_waking("down.example.com"));
+        assert!(manager.is_quarantined("down.example.com"));
+    }
+
+    /// Failover, restart and rollback of an app the manager does not know
+    /// are errors, not silent successes.
+    #[tokio::test]
+    async fn slot_moves_of_an_unknown_app_are_errors() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let manager = test_manager(&temp_dir, &sites);
+        for result in [
+            manager.failover("nope.example.com").await,
+            manager.restart("nope.example.com").await,
+            manager.rollback("nope.example.com").await,
+            manager.deploy("nope.example.com", "blue").await,
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("App not found: nope.example.com"), "{err}");
+        }
+    }
+
+    /// A request-triggered failover is skipped while a deploy is in progress
+    /// and while the app is quarantined; otherwise it deploys the other
+    /// slot — here, an app with no start script, which the failed start
+    /// quarantines.
+    #[tokio::test]
+    async fn a_request_triggered_failover_respects_deploys_and_quarantine() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "flaky.example.com";
+        site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\ndomain = \"{name}\"\n"),
+        );
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+        mark_running(&manager, name).await;
+        let mut events = manager.subscribe();
+
+        // A current-thread runtime: each spawned failover runs during the
+        // sleep that follows it, while its condition still holds.
+        assert!(manager.deployment_manager.mark_deploying(name));
+        manager.trigger_async_failover(name.to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        manager.deployment_manager.unmark_deploying(name);
+        manager.quarantined.lock().insert(name.to_string());
+        manager.trigger_async_failover(name.to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "no deploy started while deploying or quarantined"
+        );
+
+        manager.quarantined.lock().clear();
+        manager.trigger_async_failover(name.to_string());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("a failover deploy")
+            .unwrap();
+        assert!(
+            matches!(&event, AppEvent::DeployStage { slot, from, stage, .. }
+                if slot == "green" && from == "blue" && stage == "start"),
+            "{event:?}"
+        );
+        for _ in 0..100 {
+            if manager.is_quarantined(name) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(manager.is_quarantined(name));
+        let app = manager.get_app(name).await.unwrap();
+        assert_eq!(app.current_slot, "blue", "the live slot keeps serving");
+        assert_eq!(app.green.status, InstanceStatus::Failed);
+    }
+
+    /// The trigger poller watches only apps with a start script, forgets
+    /// apps that are gone, and consumes a touch that lands while a deploy is
+    /// running — it is not replayed once the deploy finishes.
+    #[tokio::test]
+    async fn a_trigger_during_a_deploy_is_not_replayed() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "busy.example.com";
+        let site = site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\nstart_script = \"./never\"\n"),
+        );
+        site_with_app_infos(
+            &sites,
+            "static.example.com",
+            "name = \"static.example.com\"\n",
+        );
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+        let mut events = manager.subscribe();
+
+        manager.check_restart_triggers().await;
+        assert_eq!(
+            manager.restart_triggers.lock().keys().collect::<Vec<_>>(),
+            vec![name],
+            "only apps with a start script are polled"
+        );
+
+        std::fs::write(site.join("restart.txt"), "").unwrap();
+        assert!(manager.deployment_manager.mark_deploying(name));
+        manager.check_restart_triggers().await;
+        manager.deployment_manager.unmark_deploying(name);
+        manager.check_restart_triggers().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(events.try_recv().is_err(), "no deploy was started");
+        assert!(manager.restart_triggers.lock()[name].is_some());
+
+        std::fs::remove_dir_all(&site).unwrap();
+        manager.discover_apps_readonly().await.unwrap();
+        manager.check_restart_triggers().await;
+        assert!(manager.restart_triggers.lock().is_empty());
+    }
+
+    // --- routable domains and presence ---
+
+    /// A sleeping app has no process, but its hosts stay routable — every
+    /// one a request may arrive on, `www.`-less and `.test` twins included —
+    /// so its certificate is kept and the first request can wake it. Awake
+    /// and stopped, only its redirect hosts remain.
+    #[tokio::test]
+    async fn a_sleeping_app_keeps_its_hosts_routable() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        site_with_app_infos(
+            &sites,
+            "shop.example.com",
+            "name = \"shop.example.com\"\ndomain = \"www.shop.example.com\"\n\
+             domains = [\"shop.example.net\"]\nredirect_from = [\"old-shop.example.com\"]\n",
+        );
+        let config_manager = Arc::new(
+            crate::config::ConfigManager::new(temp_dir.path().join("proxy.conf").to_str().unwrap())
+                .unwrap(),
+        );
+        let port_manager =
+            Arc::new(PortManager::new(temp_dir.path().join("run").to_str().unwrap()).unwrap());
+        let manager =
+            AppManager::new(sites.to_str().unwrap(), port_manager, config_manager, true).unwrap();
+        manager.discover_apps_readonly().await.unwrap();
+
+        assert_eq!(
+            manager.all_routable_domains().await,
+            vec!["old-shop.example.com".to_string()]
+        );
+
+        manager.asleep.lock().insert("shop.example.com".into());
+        let domains = manager.all_routable_domains().await;
+        for host in [
+            "www.shop.example.com",
+            "shop.example.com",
+            "www.shop.example.test",
+            "shop.example.net",
+            "shop.example.test",
+            "old-shop.example.com",
+        ] {
+            assert!(domains.contains(&host.to_string()), "{host} in {domains:?}");
+        }
+    }
+
+    /// `presence` reports, per app, the visitors and open requests of the
+    /// requests routed to it.
+    #[tokio::test]
+    async fn presence_follows_routed_requests() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "busy.example.com";
+        site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\ndomain = \"{name}\"\n"),
+        );
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+        mark_running(&manager, name).await;
+
+        let target = manager.resolve_app_request(name, &|_| true).await.unwrap();
+        let open = target.open.unwrap();
+        open.note_visitor("203.0.113.9".parse().unwrap());
+        let presence = manager.presence();
+        assert_eq!(presence[name].visitors, 1);
+        assert_eq!(presence[name].open_requests, 1);
+        drop(open);
+        assert_eq!(manager.presence()[name].open_requests, 0);
+    }
+
+    /// A health check that passes, or answers 4xx (the app is up, its
+    /// health path is wrong), clears the failure count; an app being
+    /// deployed, quarantined or asleep is not probed at all.
+    #[tokio::test]
+    async fn health_checks_reset_failures_and_skip_apps_not_to_probe() {
+        use std::sync::atomic::AtomicU16;
+        let status = Arc::new(AtomicU16::new(200));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answer = status.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let code = answer.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "probed.example.com";
+        site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\nhealth_check = \"/health\"\n"),
+        );
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+        {
+            let mut apps = manager.apps.lock().await;
+            let app = apps.get_mut(name).unwrap();
+            app.blue.port = port;
+            app.blue.pid = Some(4242);
+            manager.publish_routes(&apps);
+        }
+        let failures = |m: &AppManager| m.health_failures.lock().get(name).copied();
+
+        manager.health_failures.lock().insert(name.into(), 2);
+        manager.check_health().await;
+        assert_eq!(failures(&manager), None, "healthy clears the count");
+
+        status.store(404, Ordering::Relaxed);
+        manager.health_failures.lock().insert(name.into(), 2);
+        manager.check_health().await;
+        assert_eq!(failures(&manager), None, "a 4xx is not a failure");
+        assert!(!manager.is_quarantined(name));
+
+        // Failing now, but in no state to be probed.
+        status.store(503, Ordering::Relaxed);
+        manager.health_failures.lock().insert(name.into(), 2);
+        assert!(manager.deployment_manager.mark_deploying(name));
+        manager.check_health().await;
+        manager.deployment_manager.unmark_deploying(name);
+        manager.asleep.lock().insert(name.into());
+        manager.check_health().await;
+        manager.asleep.lock().clear();
+        manager.quarantined.lock().insert(name.into());
+        manager.check_health().await;
+        assert_eq!(failures(&manager), Some(2), "never probed");
+    }
+
+    /// The dev-mode watcher restarts apps for changes to their code, not for
+    /// paths outside the sites directory, in dependency or VCS directories,
+    /// or to the top-level files discovery and the trigger poller handle.
+    #[test]
+    fn affected_app_names_ignores_what_is_not_app_code() {
+        let sites_dir = PathBuf::from("/srv/sites");
+        let paths: HashSet<PathBuf> = [
+            PathBuf::from("/elsewhere/app.example.com/main.lua"),
+            sites_dir.join("a.example.com/node_modules/x/index.js"),
+            sites_dir.join("a.example.com/.git/HEAD"),
+            sites_dir.join("b.example.com/tmp/cache"),
+            sites_dir.join("b.example.com/app.infos"),
+            sites_dir.join("b.example.com/maintenance.flag"),
+            sites_dir.join("c.example.com/app/controllers/home.sl"),
+        ]
+        .into_iter()
+        .collect();
+        let names = affected_app_names(&sites_dir, &paths, "restart.txt");
+        assert_eq!(names, HashSet::from(["c.example.com".to_string()]));
+    }
 }

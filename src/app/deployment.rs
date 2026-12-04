@@ -3874,4 +3874,555 @@ mod tests {
             "a dead process is nobody's"
         );
     }
+
+    // --- starting, verifying, reclaiming and stopping native slots ---
+
+    /// A native app at `path` started with `script`, blue on `port`.
+    fn native_app(path: &Path, script: &str, port: u16) -> AppInfo {
+        let mut app = AppInfo {
+            config: AppConfig {
+                name: "native.example.com".to_string(),
+                domain: "native.example.com".to_string(),
+                start_script: Some(script.to_string()),
+                graceful_timeout: 2,
+                ..AppConfig::default()
+            },
+            path: path.to_path_buf(),
+            blue: instance("blue"),
+            green: instance("green"),
+            current_slot: "blue".to_string(),
+            quarantined: false,
+            maintenance: false,
+            error_pages: None,
+        };
+        app.blue.port = port;
+        app
+    }
+
+    fn plain_manager() -> DeploymentManager {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        DeploymentManager::new(false, None, None, tx)
+    }
+
+    /// `(user name, uid, group name, gid, home)` of this process.
+    #[cfg(unix)]
+    fn current_user() -> (String, u32, String, u32, String) {
+        use std::ffi::CStr;
+        let uid = unsafe { libc::geteuid() };
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0 as libc::c_char; 16384];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+        assert!(!result.is_null(), "no passwd entry for uid {uid}");
+        let user = unsafe { CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        let home = unsafe { CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned();
+        let gid = pwd.pw_gid;
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut gbuf = vec![0 as libc::c_char; 16384];
+        let mut gresult: *mut libc::group = std::ptr::null_mut();
+        unsafe { libc::getgrgid_r(gid, &mut grp, gbuf.as_mut_ptr(), gbuf.len(), &mut gresult) };
+        assert!(!gresult.is_null(), "no group entry for gid {gid}");
+        let group = unsafe { CStr::from_ptr(grp.gr_name) }
+            .to_string_lossy()
+            .into_owned();
+        (user, uid, group, gid, home)
+    }
+
+    /// Spawn `program args` as the leader of its own session, in `dir`.
+    #[cfg(unix)]
+    fn spawn_leader(program: &str, args: &[&str], dir: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
+    }
+
+    /// Kills a python server the test started if the test fails before it
+    /// is stopped: unlike `sleep`, it would never exit by itself.
+    struct KillOnDrop(u32);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if proc_identity(self.0).is_some() {
+                unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// Wait for `child` to exit, reaping it.
+    fn reap(mut child: std::process::Child) -> std::process::ExitStatus {
+        child.wait().unwrap()
+    }
+
+    fn port_open(port: u16) -> bool {
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(200),
+        )
+        .is_ok()
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if cond() {
+                return true;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        cond()
+    }
+
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Nothing is started for an unknown slot name, an app name that is not
+    /// a path component, an app with no start command, or — in multi-tenant
+    /// mode — an app without a container; a failed `deploy` releases its
+    /// lock.
+    #[tokio::test]
+    async fn slots_that_must_not_start_are_refused() {
+        let site = TempDir::new().unwrap();
+        let manager = plain_manager();
+        let app = native_app(site.path(), "sleep 30", 0);
+
+        let err = manager.start_instance(&app, "purple").await.unwrap_err();
+        assert!(err.to_string().contains("Invalid slot name"), "{err}");
+
+        let mut evil = app.clone();
+        evil.config.name = "../evil".to_string();
+        assert!(manager.start_instance(&evil, "blue").await.is_err());
+
+        let mut no_script = app.clone();
+        no_script.config.start_script = None;
+        let err = manager
+            .start_instance(&no_script, "blue")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("No start script configured"),
+            "{err}"
+        );
+        let err = manager.deploy(&no_script, "blue").await.unwrap_err();
+        assert!(
+            err.to_string().contains("No start script configured"),
+            "{err}"
+        );
+        assert!(!manager.is_deploying(&app.config.name));
+
+        let err = tenant_manager()
+            .start_instance(&app, "blue")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("forbids the native start path"),
+            "{err}"
+        );
+    }
+
+    /// `soli-proxy check` validates a launch without starting it: a native
+    /// command and its user, refused outright in multi-tenant mode; a
+    /// container's whole `docker run`, image included.
+    #[test]
+    fn check_launch_validates_without_starting() {
+        let site = TempDir::new().unwrap();
+        let app = native_app(site.path(), "sleep 30", 0);
+        plain_manager().check_launch(&app).unwrap();
+
+        let mut stranger = app.clone();
+        stranger.config.user = Some("no-such-user-soli-test".to_string());
+        let err = plain_manager().check_launch(&stranger).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+
+        let err = tenant_manager().check_launch(&app).unwrap_err();
+        assert!(err.to_string().contains("multi_tenant"), "{err}");
+
+        let mut container = tenant_app(site.path(), "nginx:1.25", None);
+        container.config.start_script = Some("nginx -g daemon".to_string());
+        tenant_manager().check_launch(&container).unwrap();
+        container.config.docker_image = Some("--privileged".to_string());
+        assert!(tenant_manager().check_launch(&container).is_err());
+    }
+
+    /// A native launch runs as the app's user (or `[apps] default_user`),
+    /// with that user's uid, gid and home; an unknown user or group is an
+    /// error rather than a launch as the proxy. In dev mode a Soli start
+    /// command gets `--dev`, and only a Soli one.
+    #[cfg(unix)]
+    #[test]
+    fn native_launch_resolves_user_group_and_dev_flag() {
+        let site = TempDir::new().unwrap();
+        let (user, uid, group, gid, home) = current_user();
+        let mut app = native_app(site.path(), "sleep 30", 4321);
+        app.config.user = Some(user.clone());
+        app.config.group = Some(group.clone());
+        let launch = plain_manager().native_launch(&app, 4321).unwrap();
+        assert_eq!(launch.ids, Some((uid, gid)));
+        assert_eq!(launch.user.as_deref(), Some(user.as_str()));
+        let env = |launch: &super::NativeLaunch, key: &str| {
+            launch
+                .env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(env(&launch, "HOME"), Some(home));
+        assert_eq!(env(&launch, "PORT").as_deref(), Some("4321"));
+        assert_eq!(env(&launch, "WORKERS").as_deref(), Some("1"));
+
+        // The fleet default, when the app names no user.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let defaults = DeploymentManager::new(false, Some(user.clone()), Some(group), tx);
+        let plain = native_app(site.path(), "sleep 30", 4321);
+        assert_eq!(
+            defaults.native_launch(&plain, 4321).unwrap().ids,
+            Some((uid, gid))
+        );
+
+        let mut unknown = app.clone();
+        unknown.config.user = Some("no-such-user-soli-test".to_string());
+        let err = plain_manager().native_launch(&unknown, 1).err().unwrap();
+        assert!(err.to_string().contains("not found"), "{err}");
+        let mut bad_group = app.clone();
+        bad_group.config.group = Some("no-such-group-soli-test".to_string());
+        let err = plain_manager().native_launch(&bad_group, 1).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("Group 'no-such-group-soli-test' not found"),
+            "{err}"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let dev = DeploymentManager::new(true, None, None, tx);
+        let soli = native_app(site.path(), "soli serve . --port $PORT", 4321);
+        let launch = dev.native_launch(&soli, 4321).unwrap();
+        assert_eq!(launch.program, "soli");
+        assert_eq!(launch.args, ["serve", ".", "--port", "4321", "--dev"]);
+        assert!(!plain_manager()
+            .native_launch(&soli, 4321)
+            .unwrap()
+            .args
+            .contains(&"--dev".to_string()));
+        let other = dev.native_launch(&app, 4321).unwrap();
+        assert_eq!(other.args, ["30"]);
+    }
+
+    /// Adoption refuses what it cannot prove: a slot with no port, a native
+    /// slot in multi-tenant mode, a recorded process whose launch can no
+    /// longer be computed, one that does not listen on its port, and a port
+    /// held by another process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn verify_slot_refuses_what_it_cannot_prove() {
+        let site = TempDir::new().unwrap();
+        let registry = TempDir::new().unwrap();
+        let port = portpicker::pick_unused_port().expect("a free port");
+        let app = native_app(site.path(), "sleep 30", port);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = DeploymentManager::new(false, None, None, tx)
+            .with_spawn_registry(registry.path().join("spawned.json"));
+
+        assert_eq!(
+            manager.verify_slot(&app, "green").await,
+            SlotOwnership::Absent,
+            "no port"
+        );
+        assert_eq!(
+            tenant_manager().verify_slot(&app, "blue").await,
+            SlotOwnership::Absent
+        );
+
+        let mut child = spawn_leader("sleep", &["30"], site.path());
+        let pid = child.id();
+        for _ in 0..100 {
+            if proc_identity(pid).is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let launch = manager.native_launch(&app, port).unwrap();
+        manager.spawns.record(
+            pid,
+            &app.config.name,
+            "blue",
+            port,
+            launch.fingerprint(&app.path),
+        );
+        assert_eq!(manager.recorded_pid(&app.config.name, "blue"), Some(pid));
+
+        let stale_reason = |o: SlotOwnership| match o {
+            SlotOwnership::Stale {
+                pid: Some(p),
+                reason,
+            } if p == pid => reason,
+            other => panic!("expected Stale for {pid}, got {other:?}"),
+        };
+        let reason = stale_reason(manager.verify_slot(&app, "blue").await);
+        assert!(reason.contains("does not listen on port"), "{reason}");
+
+        let squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let reason = stale_reason(manager.verify_slot(&app, "blue").await);
+        assert!(
+            reason.contains(&format!("held by PID {}", std::process::id())),
+            "{reason}"
+        );
+        drop(squatter);
+
+        let mut unknown_user = app.clone();
+        unknown_user.config.user = Some("no-such-user-soli-test".to_string());
+        let reason = stale_reason(manager.verify_slot(&unknown_user, "blue").await);
+        assert!(reason.contains("cannot be recomputed"), "{reason}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// A port is reclaimed from the process group this proxy recorded
+    /// spawning, and from an instance a pre-registry proxy left (own
+    /// session, same user, the app's directory, the app's program) — never
+    /// from a stranger, which keeps its port.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reclaim_port_frees_only_our_own_processes() {
+        if !have_python() {
+            eprintln!("python3 not available; skipping");
+            return;
+        }
+        let site = TempDir::new().unwrap();
+        let registry = TempDir::new().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = DeploymentManager::new(false, None, None, tx)
+            .with_spawn_registry(registry.path().join("spawned.json"));
+
+        // A stranger: this test process.
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        let app = native_app(
+            site.path(),
+            "python3 -m http.server $PORT --bind 127.0.0.1",
+            port,
+        );
+        manager.reclaim_port(&app, "blue", port).await;
+        assert!(port_open(port), "a stranger keeps its port");
+        assert!(!manager.stop_pre_registry_instance(&app, "blue", port).await);
+        drop(squatter);
+
+        // One this proxy spawned and recorded.
+        let port = portpicker::pick_unused_port().unwrap();
+        let app = native_app(
+            site.path(),
+            "python3 -m http.server $PORT --bind 127.0.0.1",
+            port,
+        );
+        let port_s = port.to_string();
+        let args = ["-m", "http.server", &port_s, "--bind", "127.0.0.1"];
+        let ours = spawn_leader("python3", &args, site.path());
+        let ours_pid = ours.id();
+        let _ours_guard = KillOnDrop(ours_pid);
+        // Reaped as soon as it exits, so its group empties at once.
+        let ours = std::thread::spawn(move || reap(ours));
+        assert!(
+            wait_until(|| port_open(port)).await,
+            "python never listened"
+        );
+        let launch = manager.native_launch(&app, port).unwrap();
+        manager.spawns.record(
+            ours_pid,
+            &app.config.name,
+            "blue",
+            port,
+            launch.fingerprint(&app.path),
+        );
+        manager.reclaim_port(&app, "blue", port).await;
+        assert!(wait_until(|| !port_open(port)).await);
+        assert!(ours.join().is_ok());
+        assert_eq!(manager.recorded_pid(&app.config.name, "blue"), None);
+
+        // One a pre-registry proxy left: no record, but provably the app.
+        let legacy = spawn_leader("python3", &args, site.path());
+        let _legacy_guard = KillOnDrop(legacy.id());
+        let legacy = std::thread::spawn(move || reap(legacy));
+        assert!(
+            wait_until(|| port_open(port)).await,
+            "python never listened"
+        );
+        manager.reclaim_port(&app, "blue", port).await;
+        assert!(wait_until(|| !port_open(port)).await);
+        assert!(legacy.join().is_ok());
+    }
+
+    /// The pre-registry fallback never applies to multi-tenant apps,
+    /// containers or a slot with no port, and finds nothing on a free port.
+    #[tokio::test]
+    async fn the_pre_registry_fallback_is_narrow() {
+        let site = TempDir::new().unwrap();
+        let port = portpicker::pick_unused_port().unwrap();
+        let app = native_app(site.path(), "sleep 30", port);
+        assert!(
+            !tenant_manager()
+                .stop_pre_registry_instance(&app, "blue", port)
+                .await
+        );
+        assert!(
+            !plain_manager()
+                .stop_pre_registry_instance(&app, "blue", 0)
+                .await
+        );
+        let container = tenant_app(site.path(), "nginx:1.25", None);
+        assert!(
+            !plain_manager()
+                .stop_pre_registry_instance(&container, "blue", port)
+                .await
+        );
+        assert!(
+            !plain_manager()
+                .stop_pre_registry_instance(&app, "blue", port)
+                .await
+        );
+    }
+
+    /// An adopted process is watched like a spawned one: its exit is
+    /// reported (with a reason for the health wait) unless the stop was
+    /// ours.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_adopted_process_exit_is_reported_unless_intended() {
+        let site = TempDir::new().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = DeploymentManager::new(false, None, None, tx);
+        let app = native_app(site.path(), "sleep 30", 0);
+        let mut crashed = spawn_leader("sleep", &["30"], site.path());
+        let mut stopped = spawn_leader("sleep", &["30"], site.path());
+        let (crashed_pid, stopped_pid) = (crashed.id(), stopped.id());
+        manager.watch_adopted(&app, "blue", crashed_pid);
+        manager.watch_adopted(&app, "green", stopped_pid);
+        manager.mark_stopping(stopped_pid);
+
+        for child in [&mut crashed, &mut stopped] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let exit = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .expect("the exit is reported")
+            .unwrap();
+        assert_eq!(
+            (exit.app_name.as_str(), exit.slot.as_str(), exit.pid),
+            ("native.example.com", "blue", crashed_pid)
+        );
+        assert_eq!(
+            manager
+                .exited_pids
+                .lock()
+                .unwrap()
+                .get(&crashed_pid)
+                .map(String::as_str),
+            Some("exited (adopted process; status unknown)")
+        );
+        // The intended stop is consumed without a report.
+        assert!(wait_until(|| !manager.stopping_pids.lock().unwrap().contains(&stopped_pid)).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Stopping a slot signals only a process this proxy spawned; stopping
+    /// everything recorded takes every recorded group down and empties the
+    /// registry.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_recorded_processes_are_stopped() {
+        use std::os::unix::process::ExitStatusExt;
+        let site = TempDir::new().unwrap();
+        let manager = plain_manager();
+        let mut stranger = spawn_leader("sleep", &["30"], site.path());
+        let mut app = native_app(site.path(), "sleep 30", 0);
+        app.blue.pid = Some(stranger.id());
+        manager.stop_instance(&app, "blue").await.unwrap();
+        manager.terminate(&app, "blue", stranger.id()).await;
+        assert!(
+            stranger.try_wait().unwrap().is_none(),
+            "not ours: left alone"
+        );
+
+        let mut waiters = Vec::new();
+        for slot in ["blue", "green"] {
+            let child = spawn_leader("sleep", &["30"], site.path());
+            let pid = child.id();
+            assert!(wait_until(|| proc_identity(pid).is_some()).await);
+            manager
+                .spawns
+                .record(pid, "native.example.com", slot, 0, String::new());
+            // Reaped as soon as it exits, so its group empties at once.
+            waiters.push(std::thread::spawn(move || reap(child)));
+        }
+        manager.stop_all_recorded(Duration::from_secs(2)).await;
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap().signal(), Some(libc::SIGTERM));
+        }
+        assert!(manager.spawns.pids().is_empty());
+
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+    }
+
+    /// A process group that ignores SIGTERM is killed once the grace period
+    /// is over.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kill_group_escalates_to_sigkill() {
+        use std::os::unix::process::ExitStatusExt;
+        let site = TempDir::new().unwrap();
+        let mut child = spawn_leader("sh", &["-c", "trap '' TERM; sleep 30"], site.path());
+        let pid = child.id();
+        // Wait until the trap is in place: SIGTERM in the ignored set.
+        let ignores_term = || {
+            std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("SigIgn:"))
+                        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+                })
+                .is_some_and(|mask| mask & (1 << (libc::SIGTERM - 1)) != 0)
+        };
+        assert!(wait_until(ignores_term).await);
+        let started = std::time::Instant::now();
+        super::kill_group(pid, Duration::from_millis(300)).await;
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// The log endpoint refuses a name that is not a path component and an
+    /// unknown slot, and answers an empty log for a slot that never ran.
+    #[tokio::test]
+    async fn deployment_logs_are_bounded_to_the_slots_directory() {
+        let manager = plain_manager();
+        assert!(manager.get_deployment_log("../etc", "blue").await.is_err());
+        assert!(manager
+            .get_deployment_log("app.example.com", "purple")
+            .await
+            .is_err());
+        assert_eq!(
+            manager
+                .get_deployment_log("never-ran.soli-test.example.com", "green")
+                .await
+                .unwrap(),
+            ""
+        );
+    }
 }

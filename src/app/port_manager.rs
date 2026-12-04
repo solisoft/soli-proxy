@@ -295,4 +295,58 @@ mod tests {
         // ...and the old port is free again for someone else.
         assert_eq!(pm.get_app_name(squatted).await, None);
     }
+
+    /// The default range is 30000-40000; the allocator and the manager both
+    /// answer which port an app's slot holds, and the assignment survives a
+    /// restart through `ports.lock`.
+    #[tokio::test]
+    async fn default_range_assignments_are_remembered_and_reloaded() {
+        let temp_dir = TempDir::new().unwrap();
+        let pm = PortManager::new(temp_dir.path().to_str().unwrap()).unwrap();
+        let port = pm.allocate("app1", "blue").await.unwrap();
+        assert!((30000..=40000).contains(&port));
+        assert_eq!(pm.get_port("app1", "blue").await, Some(port));
+        assert_eq!(pm.get_port("app1", "green").await, None);
+
+        let reloaded = PortManager::new(temp_dir.path().to_str().unwrap()).unwrap();
+        reloaded.load().await.unwrap();
+        assert_eq!(reloaded.get_port("app1", "blue").await, Some(port));
+        assert_eq!(reloaded.get_app_name(port).await.as_deref(), Some("app1"));
+
+        let mut allocator = PortAllocator::new();
+        let first = allocator.allocate("app2", "green").unwrap();
+        assert!((30000..=40000).contains(&first));
+        assert_eq!(
+            allocator
+                .allocate_with_range("app2", "green", 30000, 40000)
+                .unwrap(),
+            first,
+            "an assignment inside the range is kept"
+        );
+        assert_eq!(allocator.get_port("app2", "green"), Some(first));
+    }
+
+    /// A range whose every port is taken — by another app or by a process
+    /// outside the proxy — is an error, not a port handed out twice.
+    #[test]
+    fn an_exhausted_range_is_an_error() {
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let mut allocator = PortAllocator::new();
+        let err = allocator
+            .allocate_with_range("app1", "blue", port, port)
+            .unwrap_err();
+        assert!(err.to_string().contains("No available ports"), "{err}");
+        drop(busy);
+
+        assert_eq!(
+            allocator
+                .allocate_with_range("app1", "blue", port, port)
+                .unwrap(),
+            port
+        );
+        assert!(allocator
+            .allocate_with_range("app1", "green", port, port)
+            .is_err());
+    }
 }
