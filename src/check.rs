@@ -851,4 +851,359 @@ mod tests {
         assert!(!dir.path().join("config.toml").exists());
         assert!(!dir.path().join("sites").exists());
     }
+
+    /// The problems `check_sources` finds in `proxy_conf` + `config_toml`
+    /// read from `dir`, rendered as `file: level: message`.
+    fn source_problems(dir: &Path, proxy_conf: &str, config_toml: &str) -> Vec<String> {
+        let mut report = Report::default();
+        check_sources(
+            ("proxy.conf", proxy_conf),
+            ("config.toml", config_toml),
+            dir,
+            &mut report,
+        );
+        report.problems.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn has(problems: &[String], needle: &str) -> bool {
+        problems.iter().any(|p| p.contains(needle))
+    }
+
+    /// A problem without a line renders as `file: level: message`, and a
+    /// warning says so.
+    #[test]
+    fn problems_render_with_and_without_a_line() {
+        let mut report = Report::default();
+        report.warn("config.toml", None, "careful");
+        report.error("proxy.conf", Some(7), "broken");
+        assert_eq!(
+            report.problems[0].to_string(),
+            "config.toml: warning: careful"
+        );
+        assert_eq!(
+            report.problems[1].to_string(),
+            "proxy.conf:7: error: broken"
+        );
+        assert_eq!((report.errors(), report.warnings()), (1, 1));
+    }
+
+    /// Past 100 bad lines the check gives up with one closing error instead
+    /// of reporting every line of a file that is not a proxy.conf at all.
+    #[test]
+    fn a_hopeless_proxy_conf_stops_after_a_hundred_errors() {
+        let text = "no arrow here\n".repeat(150);
+        let report = check_conf(&text);
+        assert_eq!(report.errors(), 101, "{}", report.problems.len());
+        let last = report.problems.last().unwrap();
+        assert_eq!(last.line, None);
+        assert_eq!(last.message, "more than 100 errors; stopped");
+        assert_eq!(report.problems[99].line, Some(100));
+    }
+
+    /// A bad header inside a `headers { }` block is reported at its own
+    /// line; an unclosed block at the line opening it, and the check goes on
+    /// past it without reporting its contents again.
+    #[test]
+    fn header_block_errors_are_located_and_skipped() {
+        let report = check_conf(
+            "example.com -> http://127.0.0.1:3000\n\
+             headers {\n\
+             \x20 X-Ok: yes\n\
+             \x20 not a header\n\
+             }\n\
+             other.com -> http://127.0.0.1:3001\n\
+             headers {\n\
+             \x20 X-Never: closed\n",
+        );
+        let lines: Vec<Option<usize>> = report.problems.iter().map(|p| p.line).collect();
+        assert_eq!(lines, vec![Some(4), Some(7)], "{:#?}", report.problems);
+        assert!(report.problems[1].message.contains("never closed"));
+    }
+
+    /// `split_line_prefix` takes only a well-formed `line N: ` prefix.
+    #[test]
+    fn line_prefixes_are_split_only_when_well_formed() {
+        assert_eq!(
+            split_line_prefix("line 12: bad thing"),
+            Some((12, "bad thing".to_string()))
+        );
+        assert_eq!(split_line_prefix("line twelve: bad"), None);
+        assert_eq!(split_line_prefix("line 12 bad"), None);
+        assert_eq!(split_line_prefix("bad thing"), None);
+    }
+
+    /// Blanking comments out a whole logical line (continuations, or a
+    /// headers block through its `}`) and refuses a line out of range or
+    /// already a comment, which would loop on the same error.
+    #[test]
+    fn blanking_covers_the_logical_line_and_refuses_no_ops() {
+        let mut lines: Vec<String> = [
+            "a -> b \\",
+            "  @lb:round-robin",
+            "headers {",
+            "  X-A: 1",
+            "}",
+            "c -> d",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        assert!(!blank_logical_line(&mut lines, 0));
+        assert!(!blank_logical_line(&mut lines, 7));
+
+        assert!(blank_logical_line(&mut lines, 1));
+        assert_eq!(lines[..3], ["#", "#", "headers {"]);
+        assert!(!blank_logical_line(&mut lines, 1), "already a comment");
+
+        assert!(blank_logical_line(&mut lines, 3));
+        assert_eq!(lines, ["#", "#", "#", "#", "#", "c -> d"]);
+    }
+
+    /// The `[server]`, `[tls]`, `[limits]` and `[admin]` mistakes a start
+    /// would only log, or trip on later, are reported up front.
+    #[test]
+    fn server_tls_limits_and_admin_mistakes_are_reported() {
+        let dir = TempDir::new().unwrap();
+        let problems = source_problems(
+            dir.path(),
+            "",
+            "[server]\nbind = \"127.0.0.1:8080\"\nhttps_port = 8443\nshutdown_grace_period = 7200\n\
+             [tls]\nmode = \"letsencrypt\"\ncache_dir = \"certs\"\nmin_version = \"1.1\"\n\
+             [limits]\nmax_request_size = \"lots\"\n\
+             [admin]\nbind = \"nowhere\"\n",
+        );
+        assert!(
+            has(&problems, "config.toml: warning: [server] shutdown_grace_period = 7200 is above the 3600 s ceiling"),
+            "{problems:#?}"
+        );
+        assert!(
+            has(&problems, "config.toml: error: ") && has(&problems, "1.1"),
+            "{problems:#?}"
+        );
+        assert!(
+            has(
+                &problems,
+                "warning: [tls] mode is \"letsencrypt\" but there is no [letsencrypt] section"
+            ),
+            "{problems:#?}"
+        );
+        assert!(
+            has(
+                &problems,
+                "warning: [limits] max_request_size \"lots\" is not a size"
+            ),
+            "{problems:#?}"
+        );
+        assert!(
+            has(&problems, "error: [admin] bind \"nowhere\": ")
+                && has(&problems, "the admin API will not start"),
+            "{problems:#?}"
+        );
+    }
+
+    /// A `[letsencrypt]` section, a valid size and a loopback admin leave
+    /// nothing to report.
+    #[test]
+    fn a_complete_configuration_reports_nothing() {
+        let dir = TempDir::new().unwrap();
+        let problems = source_problems(
+            dir.path(),
+            "example.com -> http://127.0.0.1:3000\n",
+            "[server]\nbind = \"127.0.0.1:8080\"\nhttps_port = 8443\nshutdown_grace_period = 30\n\
+             [tls]\nmode = \"letsencrypt\"\ncache_dir = \"certs\"\nmin_version = \"1.3\"\n\
+             [letsencrypt]\nstaging = true\nemail = \"ops@example.test\"\nterms_agreed = true\n\
+             [limits]\nmax_request_size = \"10MB\"\n\
+             [admin]\nbind = \"127.0.0.1:9090\"\n",
+        );
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// An admin password hash from `.env` that bcrypt would choke on is an
+    /// error naming the variable.
+    #[test]
+    fn an_unusable_admin_hash_from_dotenv_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "ADMIN_USER=admin\n\
+             ADMIN_PASSWORD_HASH='$2b$31$C6UzMDM.H6dfI/f/IKcEeO5yXJlWmEYoc/CzGu8NHSHFCiLq8dE/2'\n",
+        )
+        .unwrap();
+        let problems = source_problems(dir.path(), "", "[admin]\nbind = \"127.0.0.1:9090\"\n");
+        assert!(
+            has(
+                &problems,
+                "config.toml: error: admin password hash (ADMIN_PASSWORD_HASH): "
+            ),
+            "{problems:#?}"
+        );
+    }
+
+    /// A `.env` that does not parse is filed under the `.env` path, not
+    /// under config.toml.
+    #[test]
+    fn a_broken_dotenv_is_filed_under_its_own_path() {
+        let dir = TempDir::new().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "ADMIN_USER='never closed\n").unwrap();
+        let mut report = Report::default();
+        let cfg = check_sources(
+            ("proxy.conf", ""),
+            ("config.toml", ""),
+            dir.path(),
+            &mut report,
+        );
+        assert!(cfg.is_none());
+        assert_eq!(report.problems.len(), 1, "{:#?}", report.problems);
+        assert_eq!(report.problems[0].file, dotenv.display().to_string());
+    }
+
+    /// With scripting on, a missing scripts directory is an error; with it
+    /// present, each Lua file named in proxy.conf (globally or per route)
+    /// must exist there, and each missing one is reported once.
+    #[test]
+    fn lua_scripts_named_in_proxy_conf_must_exist() {
+        let dir = TempDir::new().unwrap();
+        let conf = "[global] @script:global.lua\n\
+                    a.example.com -> http://127.0.0.1:3000 @script:present.lua,missing.lua\n\
+                    b.example.com -> http://127.0.0.1:3001 @script:missing.lua\n";
+        let toml = "[scripting]\nenabled = true\nscripts_dir = \"soli-check-test-scripts\"\n";
+
+        let problems = source_problems(dir.path(), conf, toml);
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert!(
+            has(
+                &problems,
+                "error: [scripting] scripts_dir soli-check-test-scripts is not a directory"
+            ),
+            "{problems:#?}"
+        );
+
+        // Relative to the config directory when the working directory has
+        // no such directory.
+        let scripts = dir.path().join("soli-check-test-scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::write(scripts.join("present.lua"), "").unwrap();
+        let problems = source_problems(dir.path(), conf, toml);
+        let missing: Vec<&String> = problems
+            .iter()
+            .filter(|p| p.contains("Lua script"))
+            .collect();
+        assert_eq!(missing.len(), 2, "{problems:#?}");
+        assert!(has(
+            &problems,
+            "Lua script global.lua (named in proxy.conf) is not in"
+        ));
+        assert!(has(
+            &problems,
+            "Lua script missing.lua (named in proxy.conf) is not in"
+        ));
+        assert!(!has(&problems, "present.lua"));
+    }
+
+    /// Two sites claiming one app name: the second is skipped with an
+    /// error. Two sites claiming one domain: the second loses it, a warning.
+    /// A site's own unusable port range is a warning (the platform's range
+    /// is used).
+    #[test]
+    fn sites_clashing_on_names_domains_or_ports_are_reported() {
+        let sites = TempDir::new().unwrap();
+        site(
+            sites.path(),
+            "one.example.com",
+            "name = \"shop.example.com\"\n",
+        );
+        site(
+            sites.path(),
+            "two.example.com",
+            "name = \"shop.example.com\"\n",
+        );
+        site(
+            sites.path(),
+            "a.example.com",
+            "domain = \"shared.example.com\"\n",
+        );
+        site(
+            sites.path(),
+            "b.example.com",
+            "domain = \"shared.example.com\"\n",
+        );
+        site(
+            sites.path(),
+            "range.example.com",
+            "port_range_start = 100\nport_range_end = 200\n",
+        );
+        let report = sites_report(sites.path(), "");
+        assert_eq!(report.sites_checked, 5);
+        let find = |needle: &str| {
+            report
+                .problems
+                .iter()
+                .filter(|p| p.message.contains(needle))
+                .collect::<Vec<_>>()
+        };
+
+        let taken = find("app name \"shop.example.com\" is already taken by");
+        assert_eq!(taken.len(), 1, "{:#?}", report.problems);
+        assert_eq!(taken[0].severity, Severity::Error);
+
+        let shared = find("domain shared.example.com is also declared by");
+        assert_eq!(shared.len(), 1, "{:#?}", report.problems);
+        assert_eq!(shared[0].severity, Severity::Warning);
+
+        let range = find("port range unusable (starts at 100, below 1024)");
+        assert_eq!(range.len(), 1, "{:#?}", report.problems);
+        assert_eq!(range[0].severity, Severity::Warning);
+        assert!(range[0].file.contains("range.example.com"));
+    }
+
+    /// A sites directory that cannot be listed is an error, not an empty
+    /// installation.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_sites_directory_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let sites = TempDir::new().unwrap();
+        let locked = sites.path().join("sites");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok(); // root ignores modes
+        let report = sites_report(&locked, "");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        assert_eq!(report.errors(), 1, "{:#?}", report.problems);
+        assert!(report.problems[0].message.starts_with("cannot read: "));
+    }
+
+    /// An unreadable proxy.conf is an error and checked as empty; an
+    /// unreadable (not merely missing) config.toml stops the check.
+    #[test]
+    fn unreadable_inputs_are_errors() {
+        let dir = TempDir::new().unwrap();
+        // A directory where proxy.conf should be.
+        let conf = dir.path().join("proxy.conf");
+        std::fs::create_dir(&conf).unwrap();
+        let report = check_installation(&conf, &dir.path().join("sites"), false);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.file == conf.display().to_string()
+                    && p.severity == Severity::Error
+                    && p.message.starts_with("cannot read: ")),
+            "{:#?}",
+            report.problems
+        );
+
+        let dir = TempDir::new().unwrap();
+        let conf = dir.path().join("proxy.conf");
+        std::fs::write(&conf, "example.com -> http://127.0.0.1:3000\n").unwrap();
+        std::fs::create_dir(dir.path().join("config.toml")).unwrap();
+        let report = check_installation(&conf, &dir.path().join("sites"), false);
+        assert_eq!(report.problems.len(), 1, "{:#?}", report.problems);
+        assert!(report.problems[0].file.ends_with("config.toml"));
+        assert!(report.problems[0].message.starts_with("cannot read: "));
+    }
 }

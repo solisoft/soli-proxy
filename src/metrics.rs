@@ -905,4 +905,114 @@ mod idle_signal_tests {
         assert_eq!(json.errors, 1);
         assert!(json.last_request_ms.is_some());
     }
+
+    /// The TUI snapshot adds up the counters, buckets status codes by class
+    /// (ignoring codes outside 100-599), and averages response times in
+    /// milliseconds; a fresh `Metrics` reads all zeros.
+    #[test]
+    fn snapshot_buckets_status_classes_and_averages_times() {
+        let metrics = Metrics::default();
+        let empty = metrics.snapshot();
+        assert_eq!(empty.requests_total, 0);
+        assert_eq!(empty.avg_response_time_ms, 0.0);
+
+        let ms = std::time::Duration::from_millis;
+        for (status, took) in [
+            (200, 10),
+            (204, 20),
+            (301, 30),
+            (404, 40),
+            (503, 50),
+            (99, 60),
+            (700, 70),
+        ] {
+            metrics.record_request(100, 1000, status, ms(took));
+        }
+        metrics.inc_tls_connections();
+        metrics.inc_tls_connections();
+        metrics.inc_errors();
+        metrics.inc_in_flight();
+        metrics.inc_in_flight();
+        metrics.dec_in_flight();
+        let guard = metrics.in_flight_guard();
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.requests_total, 7);
+        assert_eq!(snap.requests_in_flight, 2);
+        assert_eq!(snap.bytes_received, 700);
+        assert_eq!(snap.bytes_sent, 7000);
+        assert_eq!(snap.tls_connections, 2);
+        assert_eq!(snap.errors_total, 1);
+        assert_eq!(
+            (
+                snap.status_2xx,
+                snap.status_3xx,
+                snap.status_4xx,
+                snap.status_5xx
+            ),
+            (2, 1, 1, 1)
+        );
+        assert!((snap.avg_response_time_ms - 40.0).abs() < 1e-9, "{snap:?}");
+
+        drop(guard);
+        assert_eq!(metrics.snapshot().requests_in_flight, 1);
+    }
+
+    /// The all-apps view averages each app's own response times, and an app
+    /// with no request yet averages 0 rather than dividing by zero.
+    #[test]
+    fn all_apps_view_averages_per_app() {
+        let metrics = Metrics::new();
+        let ms = std::time::Duration::from_millis;
+        metrics.record_app_request("busy", 1, 1, 200, ms(10));
+        metrics.record_app_request("busy", 1, 1, 200, ms(30));
+        let _ = metrics.app_bytes_sent_counter("idle");
+        let all = metrics.get_all_app_metrics();
+        assert_eq!(all.len(), 2);
+        assert!((all["busy"].avg_response_time_ms - 20.0).abs() < 1e-9);
+        assert_eq!(all["busy"].requests, 2);
+        assert_eq!(all["idle"].avg_response_time_ms, 0.0);
+        assert_eq!(all["idle"].requests, 0);
+    }
+
+    /// The host's memory reads from /proc/meminfo: a total, and an
+    /// available figure no larger than it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_memory_reads_this_host() {
+        let mem = system_memory().expect("/proc/meminfo is readable on Linux");
+        assert!(mem.total_bytes > 0);
+        assert!(mem.available_bytes <= mem.total_bytes);
+    }
+
+    /// Sampling a live process (this one) gives its resident memory at once;
+    /// CPU needs a previous sample, so it appears from the second call on,
+    /// as a non-negative percentage.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_stats_need_two_samples_for_cpu() {
+        let metrics = Metrics::new();
+        let pid = std::process::id();
+        let first = metrics.get_process_stats(pid).expect("own process");
+        let rss = first.memory_rss_bytes.expect("VmRSS");
+        assert!(rss > 0 && rss % 1024 == 0, "{rss}");
+        assert_eq!(first.cpu_percent, None);
+
+        // Burn a little CPU so the second sample has ticks to difference.
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(30) {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
+        let second = metrics.get_process_stats(pid).expect("own process");
+        let cpu = second.cpu_percent.expect("second sample has CPU");
+        assert!(cpu.is_finite() && cpu >= 0.0, "{cpu}");
+    }
+
+    /// A process that does not exist has no measurement at all.
+    #[test]
+    fn process_stats_of_a_missing_process_are_none() {
+        // Above the kernel's PID_MAX_LIMIT (2^22), so never a live PID.
+        assert!(Metrics::new().get_process_stats(0x7fff_fff0).is_none());
+    }
 }

@@ -388,4 +388,121 @@ mod tests {
         }
         assert!(!dir.path().join("proxy.log.1").exists());
     }
+
+    fn logging(
+        output: Option<&str>,
+        max_size: Option<&str>,
+        max_files: Option<u32>,
+    ) -> LoggingConfig {
+        LoggingConfig {
+            output: output.map(String::from),
+            max_size: max_size.map(String::from),
+            max_files,
+            ..Default::default()
+        }
+    }
+
+    /// The TUI tails a file only when the proxy logs to one: a `file:`
+    /// output, or a daemon whose stdout means `proxy.log`; never a terminal
+    /// stream or an output that does not parse.
+    #[test]
+    fn log_file_path_names_only_file_outputs() {
+        assert_eq!(
+            log_file_path(&logging(Some("file:/var/log/p.log"), None, None), false),
+            Some(PathBuf::from("/var/log/p.log"))
+        );
+        assert_eq!(log_file_path(&logging(None, None, None), false), None);
+        assert_eq!(
+            log_file_path(&logging(Some("stderr"), None, None), false),
+            None
+        );
+        assert_eq!(
+            log_file_path(&logging(Some("stderr"), None, None), true),
+            Some(default_daemon_log_path())
+        );
+        assert_eq!(
+            log_file_path(&logging(Some("syslog"), None, None), true),
+            None
+        );
+    }
+
+    /// Rotation settings: `max_size` as a size with units, `max_files` as
+    /// given, defaults otherwise; a size that does not parse is an error.
+    #[test]
+    fn rotation_reads_size_and_count() {
+        assert_eq!(
+            rotation(&logging(None, None, None)).unwrap(),
+            (DEFAULT_MAX_SIZE, DEFAULT_MAX_FILES)
+        );
+        assert_eq!(
+            rotation(&logging(None, Some("10MB"), Some(2))).unwrap(),
+            (10 * 1024 * 1024, 2)
+        );
+        assert_eq!(rotation(&logging(None, Some("0"), None)).unwrap().0, 0);
+        let err = rotation(&logging(None, Some("huge"), None)).unwrap_err();
+        assert_eq!(err.to_string(), "invalid [logging] max_size \"huge\"");
+    }
+
+    /// `validate` refuses what `init` would: a bad size, output, format or
+    /// level, and accepts a complete valid section.
+    #[test]
+    fn validate_checks_every_key() {
+        let valid = LoggingConfig {
+            level: Some("debug".into()),
+            format: Some("text".into()),
+            output: Some("file:/var/log/soli/proxy.log".into()),
+            max_size: Some("5MB".into()),
+            max_files: Some(3),
+            ..Default::default()
+        };
+        assert!(validate(&valid).is_ok());
+        let err = validate(&LoggingConfig {
+            max_size: Some("lots".into()),
+            ..valid.clone()
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "invalid [logging] max_size \"lots\"");
+        for bad in [
+            LoggingConfig {
+                output: Some("syslog".into()),
+                ..valid.clone()
+            },
+            LoggingConfig {
+                format: Some("xml".into()),
+                ..valid.clone()
+            },
+            LoggingConfig {
+                level: Some("verbose".into()),
+                ..valid.clone()
+            },
+        ] {
+            assert!(validate(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A rotation that fails (here: the directory became read-only) does
+    /// not lose the line: it is appended to the current file.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rotation_keeps_writing_to_the_current_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let path = logs.join("proxy.log");
+        let mut f = RotatingFile::open(&path, 16, 2).unwrap();
+        f.write_all(b"first line\n").unwrap();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = std::fs::File::create(logs.join("probe")).is_ok(); // root ignores modes
+        let result = f.write_all(b"second line\n");
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        if writable {
+            return;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first line\nsecond line\n"
+        );
+        assert!(!logs.join("proxy.log.1").exists());
+    }
 }

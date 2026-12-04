@@ -3357,4 +3357,344 @@ api_key = "secret123"
         assert_ne!(ours, content_hash(b"default -> http://localhost:3001\n"));
         assert_ne!(content_hash(b""), 0);
     }
+
+    /// Sizes take GB/MB/KB suffixes in any case (binary multiples) or plain
+    /// bytes; anything else, or an overflow, is not a size.
+    #[test]
+    fn parse_size_reads_binary_units() {
+        assert_eq!(parse_size("2GB"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size("10mb"), Some(10 * 1024 * 1024));
+        assert_eq!(parse_size(" 3 KB "), Some(3 * 1024));
+        assert_eq!(parse_size("512"), Some(512));
+        assert_eq!(parse_size("0"), Some(0));
+        for bad in ["", "MB", "1.5GB", "ten", "-1KB", "99999999999999999999GB"] {
+            assert_eq!(parse_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Workers {
+        worker_threads: WorkerThreads,
+    }
+
+    /// `worker_threads` is "auto" (any case) or 1..=65535; zero, negative,
+    /// too large and unknown words are refused with the accepted range.
+    #[test]
+    fn worker_threads_bounds_and_round_trip() {
+        let parse = |v: &str| toml::from_str::<Workers>(&format!("worker_threads = {v}"));
+        assert_eq!(
+            parse("\"AUTO\"").unwrap().worker_threads,
+            WorkerThreads::Auto
+        );
+        assert_eq!(
+            parse("65535").unwrap().worker_threads,
+            WorkerThreads::Count(65535)
+        );
+        for bad in ["0", "-4", "65536"] {
+            let err = parse(bad).err().expect(bad).to_string();
+            assert!(
+                err.contains("worker_threads must be in 1..=65535"),
+                "{bad}: {err}"
+            );
+        }
+        let err = parse("\"many\"").err().unwrap().to_string();
+        assert!(
+            err.contains("unknown worker_threads value: \"many\""),
+            "{err}"
+        );
+        let err = parse("1.5").err().unwrap().to_string();
+        assert!(err.contains("\"auto\" or a positive integer"), "{err}");
+
+        assert_eq!(
+            serde_json::to_string(&WorkerThreads::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WorkerThreads::Count(8)).unwrap(),
+            "8"
+        );
+        // JSON integers come in as u64; the bound applies there too.
+        assert!(serde_json::from_str::<WorkerThreads>("0").is_err());
+        assert_eq!(
+            serde_json::from_str::<WorkerThreads>("3").unwrap(),
+            WorkerThreads::Count(3)
+        );
+    }
+
+    /// `soli-proxy -d` reads the grace period from the config.toml beside
+    /// proxy.conf, and falls back to the default when the file is missing
+    /// or does not parse.
+    #[test]
+    fn shutdown_grace_period_is_read_beside_proxy_conf() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("proxy.conf");
+        let conf = conf.to_str().unwrap();
+        let default = ServerConfig::default().shutdown_grace_period();
+        assert_eq!(read_shutdown_grace_period(conf), default);
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[server]\nbind = \"127.0.0.1:80\"\nhttps_port = 443\nshutdown_grace_period = 42\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_shutdown_grace_period(conf),
+            std::time::Duration::from_secs(42)
+        );
+
+        std::fs::write(dir.path().join("config.toml"), "[server\n").unwrap();
+        assert_eq!(read_shutdown_grace_period(conf), default);
+    }
+
+    /// Every matcher serializes to the tagged JSON the admin API speaks and
+    /// reads back as the same matcher.
+    #[test]
+    fn rule_matchers_round_trip_through_json() {
+        let matchers = vec![
+            RuleMatcher::Default,
+            RuleMatcher::Prefix("/api/".into()),
+            RuleMatcher::Regex(RegexMatcher::new("^/v[0-9]+/").unwrap()),
+            RuleMatcher::Exact("/health".into()),
+            RuleMatcher::Domain("example.com".into()),
+            RuleMatcher::DomainPath("example.com".into(), "/api/".into()),
+        ];
+        let json = serde_json::to_value(&matchers).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!([
+                {"type": "default"},
+                {"type": "prefix", "value": "/api/"},
+                {"type": "regex", "value": "^/v[0-9]+/"},
+                {"type": "exact", "value": "/health"},
+                {"type": "domain", "value": "example.com"},
+                {"type": "domain_path", "domain": "example.com", "path": "/api/"},
+            ])
+        );
+        let back: Vec<RuleMatcher> = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&matchers).unwrap()
+        );
+        match &back[2] {
+            RuleMatcher::Regex(rm) => {
+                assert!(rm.is_match("/v2/users"));
+                assert!(!rm.is_match("/users/v2/"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A matcher missing a field it needs, of an unknown type, or with a
+    /// regex that does not compile is refused with the reason.
+    #[test]
+    fn malformed_rule_matchers_are_refused() {
+        let err = |v: serde_json::Value| {
+            serde_json::from_value::<RuleMatcher>(v)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(serde_json::json!("domain")).contains("expected object"));
+        assert!(err(serde_json::json!({"value": "x"})).contains("missing 'type' field"));
+        for t in ["exact", "prefix", "regex", "domain"] {
+            assert!(
+                err(serde_json::json!({"type": t})).contains("missing 'value'"),
+                "{t}"
+            );
+        }
+        assert!(
+            err(serde_json::json!({"type": "domain_path", "path": "/a"}))
+                .contains("missing 'domain'")
+        );
+        assert!(
+            err(serde_json::json!({"type": "domain_path", "domain": "a.com"}))
+                .contains("missing 'path'")
+        );
+        assert!(err(serde_json::json!({"type": "regex", "value": "("})).contains("invalid regex"));
+        assert!(err(serde_json::json!({"type": "glob", "value": "*"}))
+            .contains("unknown matcher type: glob"));
+    }
+
+    /// A ConfigManager over `proxy_conf` in a fresh directory.
+    fn manager_with(proxy_conf: &str) -> (tempfile::TempDir, ConfigManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.conf");
+        std::fs::write(&path, proxy_conf).unwrap();
+        let manager = ConfigManager::new(path.to_str().unwrap()).unwrap();
+        (dir, manager)
+    }
+
+    /// The domains certificates are ordered for: domain and domain+path
+    /// rules, each once, never localhost or an IP address; plus the app
+    /// domains registered at runtime, until they are unregistered. A clone
+    /// shares the registrations.
+    #[test]
+    fn acme_domains_come_from_domain_rules_and_registered_apps() {
+        let (_dir, manager) = manager_with(
+            "example.com -> http://127.0.0.1:3000\n\
+             example.com/api/* -> http://127.0.0.1:3001\n\
+             shop.example.com/cart -> http://127.0.0.1:3002\n\
+             localhost -> http://127.0.0.1:3003\n\
+             127.0.0.1 -> http://127.0.0.1:3004\n\
+             /static/* -> http://127.0.0.1:3005\n\
+             default -> http://127.0.0.1:3006\n",
+        );
+        assert_eq!(
+            manager.get_config().acme_domains(),
+            vec!["example.com", "shop.example.com"]
+        );
+
+        let trait_object: &dyn ConfigManagerTrait = &manager;
+        let clone = manager.clone();
+        clone.register_app_acme_domains(vec!["app.test".into(), "example.com".into()]);
+        trait_object.register_app_acme_domains(vec!["app.test".into(), "other.test".into()]);
+        assert_eq!(
+            trait_object.get_all_acme_domains(),
+            vec!["example.com", "shop.example.com", "app.test", "other.test"]
+        );
+        trait_object.unregister_app_acme_domain("app.test");
+        assert_eq!(
+            clone.get_all_acme_domains(),
+            vec!["example.com", "shop.example.com", "other.test"]
+        );
+        assert_eq!(clone.config_path(), manager.config_path());
+    }
+
+    fn rule(line: &str) -> ProxyRule {
+        parse_proxy_config(line).unwrap().0.remove(0)
+    }
+
+    /// Route edits through the trait persist to proxy.conf and are what a
+    /// reload reads back; an index out of range is an error that changes
+    /// nothing.
+    #[tokio::test]
+    async fn route_edits_persist_and_survive_a_reload() {
+        let (dir, manager) = manager_with("a.example.com -> http://127.0.0.1:3000\n");
+        let path = dir.path().join("proxy.conf");
+        let m: &dyn ConfigManagerTrait = &manager;
+
+        m.add_route(rule("b.example.com -> http://127.0.0.1:3001"))
+            .unwrap();
+        assert_eq!(m.get_config().rules.len(), 2);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("b.example.com"));
+
+        let err = m.remove_route(5).unwrap_err().to_string();
+        assert_eq!(err, "Route index 5 out of range (have 2 routes)");
+        let err = manager
+            .update_route(2, rule("c.example.com -> http://127.0.0.1:3002"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Route index 2 out of range (have 2 routes)");
+
+        manager
+            .update_route(0, rule("c.example.com -> http://127.0.0.1:3002"))
+            .unwrap();
+        m.remove_route(1).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("c.example.com") && !on_disk.contains("a.example.com"));
+        assert!(!on_disk.contains("b.example.com"), "{on_disk}");
+
+        m.update_rules(
+            vec![rule("d.example.com -> http://127.0.0.1:3003")],
+            vec!["cors.lua".into()],
+        )
+        .unwrap();
+        let err = m
+            .update_rules(vec![], vec!["../evil.lua".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid global script name"), "{err}");
+
+        // An edit made behind the manager's back is picked up by reload.
+        std::fs::write(&path, "e.example.com -> http://127.0.0.1:3004\n").unwrap();
+        m.reload().await.unwrap();
+        assert_eq!(m.get_config().acme_domains(), vec!["e.example.com"]);
+        assert!(m.get_config().global_scripts.is_empty());
+    }
+
+    /// With the watcher on, an edit made to proxy.conf by someone else is
+    /// loaded without an explicit reload; a missing proxy.conf is created
+    /// empty so there is something to watch.
+    #[test]
+    fn the_watcher_reloads_an_edited_proxy_conf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.conf");
+        let mut manager = ConfigManager::new(path.to_str().unwrap()).unwrap();
+        assert!(!path.exists());
+        manager.start_watcher().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert!(manager.get_config().rules.is_empty());
+
+        std::fs::write(&path, "watched.example.com -> http://127.0.0.1:3000\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while manager.get_config().rules.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "edit never reloaded");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            manager.get_config().acme_domains(),
+            vec!["watched.example.com"]
+        );
+    }
+
+    /// A config.toml that exists but cannot be read stops the start with
+    /// the path; so does a `.env` that cannot be read.
+    #[test]
+    fn unreadable_config_files_are_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("proxy.conf");
+        std::fs::write(&conf, "").unwrap();
+        std::fs::create_dir(dir.path().join("config.toml")).unwrap();
+        let err = ConfigManager::new(conf.to_str().unwrap()).err().unwrap();
+        assert!(
+            format!("{err:#}").contains(&format!(
+                "failed to read {}",
+                dir.path().join("config.toml").display()
+            )),
+            "{err:#}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".env")).unwrap();
+        let err = read_dotenv_credentials(dir.path()).unwrap_err().to_string();
+        assert!(err.contains(".env"), "{err}");
+    }
+
+    /// `write_atomic` refuses a path with no file name, and a failed
+    /// replacement (the target is a directory) leaves no temporary file.
+    #[test]
+    fn write_atomic_failures_leave_nothing_behind() {
+        let err = write_atomic(Path::new("/"), b"x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("proxy.conf");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("inside"), "keep").unwrap();
+        assert!(write_atomic(&target, b"new").is_err());
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["proxy.conf"]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("inside")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// A route's `@noauth` paths are exempt from its Basic Auth.
+    #[test]
+    fn a_rule_reports_its_auth_exempt_paths() {
+        let r = rule(
+            "example.com -> http://127.0.0.1:3000 \
+             @auth:admin:$2b$04$C6UzMDM.H6dfI/f/IKcEeO5yXJlWmEYoc/CzGu8NHSHFCiLq8dE/2 \
+             @noauth:/health,/public/*",
+        );
+        assert!(r.is_auth_exempt("/health"));
+        assert!(r.is_auth_exempt("/public/logo.png"));
+        assert!(!r.is_auth_exempt("/admin"));
+    }
 }

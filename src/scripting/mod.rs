@@ -1355,4 +1355,185 @@ mod tests {
             assert_eq!(probe(&engine), "nil");
         }
     }
+
+    fn continued(result: RequestHookResult) -> LuaRequest {
+        match result {
+            RequestHookResult::Continue(r) => r,
+            RequestHookResult::Deny { status, body } => panic!("denied {status} {body}"),
+        }
+    }
+
+    /// A script that defines no hooks changes nothing: requests continue
+    /// untouched, routes keep their target, responses are unmodified, and
+    /// route-script calls naming an unknown script behave the same.
+    #[test]
+    fn absent_hooks_and_unknown_route_scripts_are_no_ops() {
+        let (_dir, engine) = engine_with("helper = 1\n");
+        assert!(!engine.has_on_request() && !engine.has_on_route());
+        assert!(!engine.has_on_response() && !engine.has_on_request_end());
+
+        let mut r = req();
+        r.headers.insert("x-in".into(), "1".into());
+        let out = continued(engine.call_on_request(&mut r));
+        assert_eq!(out.headers, r.headers);
+        assert!(matches!(
+            engine.call_on_route(&r, "http://t"),
+            RouteHookResult::Default
+        ));
+        let mods = engine.call_on_response(&r, 200, &HashMap::new());
+        assert!(mods.set_headers.is_empty() && mods.replace_body.is_none());
+        engine.call_on_request_end(&r, 200, 1.0, "http://t");
+
+        let out = continued(engine.call_route_on_request("nope.lua", &mut r));
+        assert_eq!(out.headers, r.headers);
+        assert!(matches!(
+            engine.call_route_on_route("nope.lua", &r, "http://t"),
+            RouteHookResult::Default
+        ));
+        let mods = engine.call_route_on_response("nope.lua", &r, 200, &HashMap::new());
+        assert!(mods.override_status.is_none() && mods.remove_headers.is_empty());
+        engine.call_route_on_request_end("nope.lua", &r, 200, 1.0, "http://t");
+        assert!(!engine.has_route_script("nope.lua"));
+    }
+
+    /// on_request may return a table without `status` or any other value:
+    /// either way the request continues, carrying the header changes the
+    /// hook made; only a table with `status` denies.
+    #[test]
+    fn on_request_return_values_other_than_a_deny_continue() {
+        for ret in ["{}", "{ body = 'ignored' }", "true", "42"] {
+            let (_dir, engine) = engine_with(&format!(
+                "function on_request(req) req:set_header('x-seen', 'yes'); return {ret} end"
+            ));
+            let out = continued(engine.call_on_request(&mut req()));
+            assert_eq!(
+                out.headers.get("x-seen").map(String::as_str),
+                Some("yes"),
+                "{ret}"
+            );
+        }
+        let (_dir, engine) =
+            engine_with("function on_request(req) return { status = 403, body = 'no' } end");
+        assert!(matches!(
+            engine.call_on_request(&mut req()),
+            RequestHookResult::Deny { status: 403, ref body } if body == "no"
+        ));
+    }
+
+    /// on_response's helpers set and remove headers, replace the body and
+    /// override the status; the proxy receives each change.
+    #[test]
+    fn on_response_helpers_report_every_modification() {
+        let (_dir, engine) = engine_with(
+            r#"
+            function on_response(req, resp)
+                resp:set_header("x-added", "1")
+                resp:remove_header("server")
+                resp:remove_header("x-powered-by")
+                resp:replace_body("replaced")
+                resp:set_status(418)
+            end
+            "#,
+        );
+        let mods = engine.call_on_response(&req(), 200, &HashMap::new());
+        assert_eq!(
+            mods.set_headers.get("x-added").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(mods.remove_headers, vec!["server", "x-powered-by"]);
+        assert_eq!(mods.replace_body.as_deref(), Some("replaced"));
+        assert_eq!(mods.override_status, Some(418));
+    }
+
+    /// A failing on_request_end (global or per route) is logged and
+    /// swallowed: the response is already sent, and the engine keeps
+    /// serving.
+    #[test]
+    fn a_failing_on_request_end_is_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = format!("{PROBE}\nfunction on_request_end(req, s, ms, t) error('late') end");
+        std::fs::write(dir.path().join("g.lua"), &failing).unwrap();
+        std::fs::write(dir.path().join("r.lua"), &failing).unwrap();
+        let engine = LuaEngine::with_route_scripts(
+            dir.path(),
+            1,
+            Duration::from_millis(100),
+            &["g.lua".to_string()],
+            &["r.lua".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert!(engine.may_run_on_request_end());
+        engine.call_on_request_end(&req(), 500, 3.0, "http://t");
+        engine.call_route_on_request_end("r.lua", &req(), 500, 3.0, "http://t");
+        assert_eq!(probe(&engine), "nil");
+    }
+
+    /// The `log` module is available to scripts at every level and does not
+    /// interrupt the hook that calls it.
+    #[test]
+    fn scripts_can_log_at_every_level() {
+        let (_dir, engine) = engine_with(
+            r#"
+            function on_request(req)
+                log.debug("d"); log.info("i"); log.warn("w"); log.error("e")
+                req:set_header("x-after-log", "ok")
+            end
+            "#,
+        );
+        let out = continued(engine.call_on_request(&mut req()));
+        assert_eq!(out.headers["x-after-log"], "ok");
+    }
+
+    /// Building per-route pools skips what it must not load: a global
+    /// script that does not exist, a route script also listed as global,
+    /// one that does not exist, and one whose path leaves the scripts
+    /// directory through a symlink. Every worker gets its own state.
+    #[cfg(unix)]
+    #[test]
+    fn route_script_pools_skip_missing_global_and_escaping_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let hook = "function on_route(req, t) return 'http://override' end";
+        std::fs::write(dir.path().join("ok.lua"), hook).unwrap();
+        std::fs::write(dir.path().join("shared.lua"), hook).unwrap();
+        std::fs::write(outside.path().join("evil.lua"), hook).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("evil.lua"), dir.path().join("evil.lua"))
+            .unwrap();
+
+        let names: Vec<String> = ["ok.lua", "shared.lua", "missing.lua", "evil.lua"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let engine = LuaEngine::with_route_scripts(
+            dir.path(),
+            3,
+            Duration::from_millis(100),
+            &["shared.lua".to_string(), "gone.lua".to_string()],
+            &names,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(engine.inner.states.len(), 3);
+        assert!(engine.has_on_route(), "shared.lua is loaded globally");
+        assert!(engine.has_route_script("ok.lua"));
+        assert_eq!(engine.inner.route_scripts["ok.lua"].states.len(), 3);
+        for skipped in ["shared.lua", "missing.lua", "evil.lua"] {
+            assert!(!engine.has_route_script(skipped), "{skipped}");
+        }
+        assert!(matches!(
+            engine.call_route_on_route("ok.lua", &req(), "http://t"),
+            RouteHookResult::Override(ref u) if u == "http://override"
+        ));
+    }
+
+    /// Scripting is off by default, reads `./scripts/lua`, and gives a hook
+    /// 10 ms.
+    #[test]
+    fn scripting_config_defaults() {
+        let cfg = ScriptingConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.scripts_dir, PathBuf::from("./scripts/lua"));
+        assert_eq!(cfg.hook_timeout_ms, 10);
+    }
 }

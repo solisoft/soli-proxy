@@ -263,4 +263,170 @@ mod tests {
         };
         assert!(TlsManager::new(&cfg).is_err());
     }
+
+    fn install_provider() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    fn resolver_counts(m: &TlsManager) -> String {
+        format!("{:?}", m.cert_resolver())
+    }
+
+    /// A certificate/key pair for `sans`, as PEM.
+    fn pair(sans: &[&str]) -> (String, String) {
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = sans
+            .iter()
+            .map(|s| rcgen::SanType::DnsName(s.to_string()))
+            .collect();
+        let cert = Certificate::from_params(params).unwrap();
+        (
+            cert.serialize_pem().unwrap(),
+            cert.serialize_private_key_pem(),
+        )
+    }
+
+    fn write_pair(dir: &std::path::Path, stem: &str, (cert, key): &(String, String)) {
+        std::fs::write(dir.join(format!("{stem}.cert.pem")), cert).unwrap();
+        std::fs::write(dir.join(format!("{stem}.key.pem")), key).unwrap();
+    }
+
+    /// DNS names and IP addresses in a PEM certificate's SANs.
+    fn sans_of(cert_pem: &[u8]) -> Vec<String> {
+        use x509_parser::prelude::GeneralName;
+        let der = rustls_pki_types::CertificateDer::from_pem_slice(cert_pem).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let sans = cert.subject_alternative_name().unwrap().unwrap();
+        sans.value
+            .general_names
+            .iter()
+            .map(|n| match n {
+                GeneralName::DNSName(d) => d.to_string(),
+                GeneralName::IPAddress(ip) => match ip.len() {
+                    4 => std::net::IpAddr::from(<[u8; 4]>::try_from(*ip).unwrap()).to_string(),
+                    _ => std::net::IpAddr::from(<[u8; 16]>::try_from(*ip).unwrap()).to_string(),
+                },
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    use rustls_pki_types::pem::PemObject;
+
+    /// The cache directory is created 0700, the first start generates a
+    /// self-signed fallback for localhost and 127.0.0.1 with a 0600 key, and
+    /// later starts reuse it rather than minting a new one.
+    #[cfg(unix)]
+    #[test]
+    fn self_signed_fallback_is_generated_once_then_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        install_provider();
+        let (_dir, m) = manager(None);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(m.cache_dir()), 0o700);
+
+        m.load_self_signed_fallback().unwrap();
+        let cert_path = m.cache_dir().join("self-signed.cert.pem");
+        let key_path = m.cache_dir().join("self-signed.key.pem");
+        let first = std::fs::read(&cert_path).unwrap();
+        assert_eq!(sans_of(&first), vec!["localhost", "127.0.0.1"]);
+        assert_eq!(mode(&key_path), 0o600);
+        assert!(resolver_counts(&m).contains("has_fallback: true"));
+
+        // A key left readable by an older install is tightened on reuse.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let again = TlsManager::new(&TlsConfig {
+            cache_dir: m.cache_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        again.load_self_signed_fallback().unwrap();
+        assert_eq!(std::fs::read(&cert_path).unwrap(), first);
+        assert_eq!(mode(&key_path), 0o600);
+        assert!(resolver_counts(&again).contains("has_fallback: true"));
+    }
+
+    /// Dev mode's extra names (DNS names and IP addresses) are added to a
+    /// regenerated fallback, replacing the cached one.
+    #[test]
+    fn regenerated_fallback_carries_the_extra_sans() {
+        install_provider();
+        let (_dir, m) = manager(None);
+        m.load_self_signed_fallback().unwrap();
+        let cert_path = m.cache_dir().join("self-signed.cert.pem");
+        let before = std::fs::read(&cert_path).unwrap();
+
+        m.regenerate_fallback_with_sans(&["app.test".into(), "10.1.2.3".into(), "::1".into()])
+            .unwrap();
+        let after = std::fs::read(&cert_path).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(
+            sans_of(&after),
+            vec!["localhost", "127.0.0.1", "app.test", "10.1.2.3", "::1"]
+        );
+        // The key on disk belongs to the new certificate.
+        let key = std::fs::read(m.cache_dir().join("self-signed.key.pem")).unwrap();
+        assert!(certified_key_from_pem(&after, &key).is_ok());
+    }
+
+    /// `load_cached_certs` registers each named domain whose files load and
+    /// skips the rest (missing, foreign or corrupt) without failing.
+    #[test]
+    fn load_cached_certs_registers_only_loadable_domains() {
+        install_provider();
+        let (_dir, m) = manager(None);
+        let dir = m.cache_dir();
+        write_pair(dir, "a.test", &pair(&["a.test"]));
+        write_pair(dir, "foreign.test", &pair(&["elsewhere.test"]));
+        let (cert, _) = pair(&["corrupt.test"]);
+        write_pair(dir, "corrupt.test", &(cert, "not a key".into()));
+
+        let domains: Vec<String> = ["a.test", "missing.test", "foreign.test", "corrupt.test"]
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        m.load_cached_certs(&domains).unwrap();
+        assert_eq!(
+            resolver_counts(&m),
+            "AcmeCertResolver { domains: 1, wildcards: 0, has_fallback: false }"
+        );
+    }
+
+    /// Scanning the cache picks up every `<domain>.cert.pem` pair and every
+    /// `_wildcard.<parent>` pair, and ignores the self-signed fallback,
+    /// unrelated files and pairs that do not load.
+    #[test]
+    fn load_all_cached_certs_scans_domains_and_wildcards() {
+        install_provider();
+        let (_dir, m) = manager(None);
+        let dir = m.cache_dir();
+        write_pair(dir, "a.test", &pair(&["a.test"]));
+        write_pair(dir, "b.test", &pair(&["b.test"]));
+        write_pair(dir, "_wildcard.solisoft.test", &pair(&["*.solisoft.test"]));
+        write_pair(dir, "_wildcard.wrong.test", &pair(&["wrong.test"]));
+        write_pair(dir, "self-signed", &pair(&["localhost"]));
+        write_pair(dir, "foreign.test", &pair(&["elsewhere.test"]));
+        let (cert, _) = pair(&["corrupt.test"]);
+        write_pair(dir, "corrupt.test", &(cert.clone(), "not a key".into()));
+        let (wild, _) = pair(&["*.corrupt.test"]);
+        write_pair(dir, "_wildcard.corrupt.test", &(wild, "not a key".into()));
+        std::fs::write(dir.join("account_credentials.json"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+
+        m.load_all_cached_certs().unwrap();
+        assert_eq!(
+            resolver_counts(&m),
+            "AcmeCertResolver { domains: 2, wildcards: 1, has_fallback: false }"
+        );
+    }
+
+    /// A cache directory removed after startup is "nothing cached", not an
+    /// error.
+    #[test]
+    fn load_all_cached_certs_tolerates_a_missing_directory() {
+        let (_dir, m) = manager(None);
+        std::fs::remove_dir_all(m.cache_dir()).unwrap();
+        m.load_all_cached_certs().unwrap();
+        assert!(resolver_counts(&m).contains("domains: 0"));
+    }
 }

@@ -872,4 +872,860 @@ mod tests {
             .expect("must resolve when cache_dir is a symlink");
         assert!(p.starts_with(real.path().canonicalize().unwrap()));
     }
+
+    // ---- Certificates, resolver and TLS handshakes, all offline ----
+
+    use tokio_rustls::rustls;
+
+    fn install_provider() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    /// A self-signed certificate and its key, as PEM, for `sans` (IP
+    /// addresses become IP SANs), valid until `not_after` (rcgen's far-future
+    /// default when `None`).
+    fn self_signed(sans: &[&str], not_after: Option<(i32, u8, u8)>) -> (String, String) {
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = sans
+            .iter()
+            .map(|s| match s.parse::<std::net::IpAddr>() {
+                Ok(ip) => rcgen::SanType::IpAddress(ip),
+                Err(_) => rcgen::SanType::DnsName(s.to_string()),
+            })
+            .collect();
+        if let Some((y, m, d)) = not_after {
+            params.not_after = rcgen::date_time_ymd(y, m, d);
+        }
+        let cert = rcgen::Certificate::from_params(params).unwrap();
+        (
+            cert.serialize_pem().unwrap(),
+            cert.serialize_private_key_pem(),
+        )
+    }
+
+    fn certified(sans: &[&str]) -> Arc<CertifiedKey> {
+        install_provider();
+        let (cert, key) = self_signed(sans, None);
+        Arc::new(certified_key_from_pem(cert.as_bytes(), key.as_bytes()).unwrap())
+    }
+
+    /// The UTC calendar date `days` from now.
+    fn date_in(days: i64) -> (i32, u8, u8) {
+        let d = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(days * 24))
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .date();
+        (d.year() as i32, d.month() as u8, d.day() as u8)
+    }
+
+    fn write_pair(dir: &Path, stem: &str, cert: &str, key: &str) {
+        std::fs::write(dir.join(format!("{stem}.cert.pem")), cert).unwrap();
+        std::fs::write(dir.join(format!("{stem}.key.pem")), key).unwrap();
+    }
+
+    /// Accepts whatever the server presents: these tests look at *which*
+    /// certificate it picks, not at its validity.
+    #[derive(Debug)]
+    struct AnyServerCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// Run a TLS handshake in memory between `server` and a client asking for
+    /// `server_name` (a DNS name is sent as SNI, an IP address sends none)
+    /// with `versions`; the leaf certificate the server presented, or the
+    /// error that ended the handshake.
+    fn presented_cert(
+        server: Arc<ServerConfig>,
+        server_name: &str,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> std::result::Result<CertificateDer<'static>, rustls::Error> {
+        let client_config = rustls::ClientConfig::builder_with_protocol_versions(versions)
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyServerCert))
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client_config), name).unwrap();
+        let mut server = rustls::ServerConnection::new(server).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..16 {
+            buf.clear();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).unwrap();
+                server.process_new_packets()?;
+            }
+            buf.clear();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).unwrap();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!client.is_handshaking(), "handshake did not finish");
+        Ok(client.peer_certificates().expect("server certificate")[0]
+            .clone()
+            .into_owned())
+    }
+
+    const BOTH: &[&rustls::SupportedProtocolVersion] =
+        &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+    fn served(resolver: &Arc<AcmeCertResolver>, name: &str) -> Option<CertificateDer<'static>> {
+        install_provider();
+        presented_cert(build_server_config(resolver.clone()).unwrap(), name, BOTH).ok()
+    }
+
+    /// The resolver picks the exact-SNI certificate first, then a wildcard
+    /// registered under the parent one label up, then the fallback; an exact
+    /// entry wins over a wildcard covering the same name.
+    #[test]
+    fn resolver_picks_exact_then_wildcard_then_fallback_by_sni() {
+        let resolver = Arc::new(AcmeCertResolver::new());
+        let exact = certified(&["example.test"]);
+        let shadowing = certified(&["crm.solisoft.test"]);
+        let wildcard = certified(&["*.solisoft.test"]);
+        let fallback = certified(&["localhost"]);
+        resolver.set_cert("example.test", exact.clone());
+        resolver.set_cert("crm.solisoft.test", shadowing.clone());
+        resolver.set_wildcard_cert("solisoft.test", wildcard.clone());
+        resolver.set_fallback(fallback.clone());
+
+        assert_eq!(
+            served(&resolver, "example.test"),
+            Some(exact.cert[0].clone())
+        );
+        assert_eq!(
+            served(&resolver, "crm.solisoft.test"),
+            Some(shadowing.cert[0].clone())
+        );
+        assert_eq!(
+            served(&resolver, "shop.solisoft.test"),
+            Some(wildcard.cert[0].clone())
+        );
+        // One label deep only, and the bare parent is not covered either.
+        for name in ["a.b.solisoft.test", "solisoft.test", "other.test"] {
+            assert_eq!(
+                served(&resolver, name),
+                Some(fallback.cert[0].clone()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A client sending no SNI (it connected by IP address) gets the
+    /// fallback certificate.
+    #[test]
+    fn resolver_serves_the_fallback_without_sni() {
+        let resolver = Arc::new(AcmeCertResolver::new());
+        resolver.set_cert("example.test", certified(&["example.test"]));
+        let fallback = certified(&["localhost", "127.0.0.1"]);
+        resolver.set_fallback(fallback.clone());
+        assert_eq!(
+            served(&resolver, "127.0.0.1"),
+            Some(fallback.cert[0].clone())
+        );
+    }
+
+    /// With no matching certificate and no fallback the resolver returns
+    /// nothing and the handshake fails rather than presenting some other
+    /// domain's certificate.
+    #[test]
+    fn resolver_without_match_or_fallback_fails_the_handshake() {
+        let resolver = Arc::new(AcmeCertResolver::new());
+        resolver.set_cert("example.test", certified(&["example.test"]));
+        assert_eq!(served(&resolver, "other.test"), None);
+        assert_eq!(served(&resolver, "127.0.0.1"), None);
+        assert!(served(&resolver, "example.test").is_some());
+    }
+
+    /// `Debug` reports how many certificates are loaded, not the keys.
+    #[test]
+    fn resolver_debug_reports_counts() {
+        let resolver = AcmeCertResolver::new();
+        assert_eq!(
+            format!("{resolver:?}"),
+            "AcmeCertResolver { domains: 0, wildcards: 0, has_fallback: false }"
+        );
+        let ck = certified(&["a.test"]);
+        resolver.set_cert("a.test", ck.clone());
+        resolver.set_cert("b.test", ck.clone());
+        resolver.set_wildcard_cert("c.test", ck.clone());
+        resolver.set_fallback(ck);
+        assert_eq!(
+            format!("{resolver:?}"),
+            "AcmeCertResolver { domains: 2, wildcards: 1, has_fallback: true }"
+        );
+    }
+
+    /// `build_server_config` accepts TLS 1.2 clients; `min_version = 1.3`
+    /// refuses them and still serves TLS 1.3.
+    #[test]
+    fn min_tls_version_is_enforced_in_the_handshake() {
+        install_provider();
+        let resolver = Arc::new(AcmeCertResolver::new());
+        resolver.set_fallback(certified(&["localhost"]));
+        let tls12_only: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        let tls13_only: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+        let default = build_server_config(resolver.clone()).unwrap();
+        assert!(presented_cert(default.clone(), "localhost", tls12_only).is_ok());
+        assert!(presented_cert(default, "localhost", tls13_only).is_ok());
+
+        let strict = build_server_config_with(resolver, TlsMinVersion::Tls13).unwrap();
+        assert!(presented_cert(strict.clone(), "localhost", tls12_only).is_err());
+        assert!(presented_cert(strict, "localhost", tls13_only).is_ok());
+    }
+
+    /// A saved certificate loads back as the same certificate, and loading
+    /// tightens a key file left world-readable to 0600.
+    #[cfg(unix)]
+    #[test]
+    fn load_certificate_round_trips_and_tightens_key_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = self_signed(&["example.test"], None);
+        save_certificate(dir.path(), "example.test", &cert, &key).unwrap();
+        let key_path = dir.path().join("example.test.key.pem");
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = load_certificate(dir.path(), "example.test")
+            .unwrap()
+            .expect("certificate loads");
+        let expected = parse_cert_chain(cert.as_bytes()).unwrap();
+        assert_eq!(loaded.cert, expected);
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// Missing files and invalid domain names are "no certificate", not an
+    /// error; so is a certificate whose SANs do not name the domain.
+    #[test]
+    fn load_certificate_skips_missing_invalid_and_foreign_certs() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_certificate(dir.path(), "example.test")
+            .unwrap()
+            .is_none());
+        assert!(load_certificate(dir.path(), "../etc").unwrap().is_none());
+
+        // Only the cert half present.
+        let (cert, key) = self_signed(&["half.test"], None);
+        std::fs::write(dir.path().join("half.test.cert.pem"), &cert).unwrap();
+        assert!(load_certificate(dir.path(), "half.test").unwrap().is_none());
+
+        // A valid pair, but issued for another name.
+        write_pair(dir.path(), "victim.test", &cert, &key);
+        assert!(load_certificate(dir.path(), "victim.test")
+            .unwrap()
+            .is_none());
+    }
+
+    /// A certificate with the loopback IP SAN loads for `127.0.0.1`.
+    #[test]
+    fn load_certificate_accepts_the_loopback_ip_san() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = self_signed(&["127.0.0.1"], None);
+        write_pair(dir.path(), "127.0.0.1", &cert, &key);
+        assert!(load_certificate(dir.path(), "127.0.0.1").unwrap().is_some());
+    }
+
+    /// Unparseable files on disk are an error, so the caller can log it,
+    /// rather than a silent skip.
+    #[test]
+    fn load_certificate_reports_corrupt_files() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, _) = self_signed(&["example.test"], None);
+        write_pair(dir.path(), "example.test", &cert, "not a key\n");
+        let err = load_certificate(dir.path(), "example.test").unwrap_err();
+        assert!(err.to_string().contains("No private key"), "{err:#}");
+    }
+
+    /// `certified_key_from_pem` refuses a PEM without a key, a key that does
+    /// not belong to the certificate, and a certificate that is not DER.
+    #[test]
+    fn certified_key_from_pem_rejects_bad_input() {
+        install_provider();
+        let (cert, key) = self_signed(&["a.test"], None);
+        let (_, other_key) = self_signed(&["b.test"], None);
+
+        let err = certified_key_from_pem(cert.as_bytes(), cert.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "No private key found in PEM");
+
+        let err = certified_key_from_pem(cert.as_bytes(), other_key.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to build CertifiedKey"),
+            "{err:#}"
+        );
+
+        let bad_base64 = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        let err = certified_key_from_pem(bad_base64.as_bytes(), key.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to parse certificate PEM"),
+            "{err:#}"
+        );
+    }
+
+    /// A wildcard pair stored as `_wildcard.<parent>` loads when its SAN is
+    /// `*.<parent>`; a missing pair, an invalid parent, or a certificate for
+    /// other names is skipped.
+    #[test]
+    fn load_wildcard_certificate_requires_the_matching_wildcard_san() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_wildcard_certificate(dir.path(), "solisoft.test")
+            .unwrap()
+            .is_none());
+        assert!(load_wildcard_certificate(dir.path(), "../x")
+            .unwrap()
+            .is_none());
+
+        let (cert, key) = self_signed(&["*.solisoft.test"], None);
+        write_pair(dir.path(), "_wildcard.solisoft.test", &cert, &key);
+        let ck = load_wildcard_certificate(dir.path(), "solisoft.test")
+            .unwrap()
+            .expect("wildcard loads");
+        assert_eq!(ck.cert, parse_cert_chain(cert.as_bytes()).unwrap());
+
+        // The apex alone, or another parent's wildcard, is not `*.other.test`.
+        let (apex, apex_key) = self_signed(&["other.test", "*.solisoft.test"], None);
+        write_pair(dir.path(), "_wildcard.other.test", &apex, &apex_key);
+        assert!(load_wildcard_certificate(dir.path(), "other.test")
+            .unwrap()
+            .is_none());
+
+        // Right SAN, unusable key: an error.
+        write_pair(dir.path(), "_wildcard.solisoft.test", &cert, "garbage");
+        assert!(load_wildcard_certificate(dir.path(), "solisoft.test").is_err());
+    }
+
+    /// The SAN checks treat anything that is not a parseable certificate as
+    /// "does not match".
+    #[test]
+    fn san_checks_reject_unparseable_certificates() {
+        for pem in ["", "garbage", CERT_PEM] {
+            assert!(
+                !cert_contains_domain(pem.as_bytes(), "example.com"),
+                "{pem}"
+            );
+            assert!(
+                !cert_contains_wildcard(pem.as_bytes(), "example.com"),
+                "{pem}"
+            );
+        }
+    }
+
+    /// Renewal is due when there is no usable certificate or it expires
+    /// within 30 days; a certificate with months left is kept.
+    #[test]
+    fn cert_expires_soon_uses_a_thirty_day_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        assert!(cert_expires_soon(path, "missing.test"));
+        assert!(cert_expires_soon(path, "bad/name"));
+
+        std::fs::write(path.join("garbage.test.cert.pem"), "garbage").unwrap();
+        assert!(cert_expires_soon(path, "garbage.test"));
+        std::fs::write(path.join("truncated.test.cert.pem"), CERT_PEM).unwrap();
+        assert!(cert_expires_soon(path, "truncated.test"));
+
+        for (name, not_after, due) in [
+            ("expired.test", Some((2000, 1, 1)), true),
+            ("ten-days.test", Some(date_in(10)), true),
+            ("sixty-days.test", Some(date_in(60)), false),
+            ("far.test", None, false),
+        ] {
+            let (cert, _) = self_signed(&[name], not_after);
+            std::fs::write(path.join(format!("{name}.cert.pem")), cert).unwrap();
+            assert_eq!(cert_expires_soon(path, name), due, "{name}");
+        }
+    }
+
+    // ---- ACME, against a scripted CA on 127.0.0.1 ----
+
+    type Route = dyn Fn(&str, &str, &str) -> (u16, Option<String>, String) + Send + Sync;
+
+    /// A scripted ACME server on 127.0.0.1: `route(method, path, base_url)`
+    /// gives each answer as (status, Location, body). Returns the base URL
+    /// and the requests it saw, as `"POST /new-order"`.
+    async fn mock_acme(route: Box<Route>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route: Arc<Route> = Arc::from(route);
+        let (b, l) = (base.clone(), log.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (route, base, log) = (route.clone(), b.clone(), l.clone());
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let method = req.method().to_string();
+                            let path = req.uri().path().to_string();
+                            log.lock().unwrap().push(format!("{method} {path}"));
+                            let (status, location, body) = route(&method, &path, &base);
+                            let mut rsp = hyper::Response::builder()
+                                .status(status)
+                                .header("Replay-Nonce", "mock-nonce")
+                                .header("Content-Type", "application/json");
+                            if let Some(location) = location {
+                                rsp = rsp.header("Location", location);
+                            }
+                            let rsp = rsp
+                                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                                .unwrap();
+                            async move { Ok::<_, std::convert::Infallible>(rsp) }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (base, log)
+    }
+
+    /// Stored account credentials naming the scripted CA's endpoints, so
+    /// restoring the account fetches no directory.
+    fn credentials_json(base: &str) -> serde_json::Value {
+        use base64::Engine;
+        let key = rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        serde_json::json!({
+            "id": format!("{base}/acct/1"),
+            "key_pkcs8": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.serialize_der()),
+            "directory": null,
+            "urls": {
+                "newNonce": format!("{base}/nonce"),
+                "newAccount": format!("{base}/new-acct"),
+                "newOrder": format!("{base}/new-order"),
+            },
+        })
+    }
+
+    /// An account on the scripted CA, over plain HTTP.
+    async fn mock_account(base: &str) -> Account {
+        let creds: AccountCredentials = serde_json::from_value(credentials_json(base)).unwrap();
+        let http =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<instant_acme::BodyWrapper<bytes::Bytes>>();
+        Account::builder_with_http(Box::new(http))
+            .from_credentials(creds)
+            .await
+            .unwrap()
+    }
+
+    fn pending_http01(base: &str) -> serde_json::Value {
+        serde_json::json!({
+            "identifier": {"type": "dns", "value": "example.test"},
+            "status": "pending",
+            "challenges": [
+                {"type": "dns-01", "url": format!("{base}/chall/2"), "token": "tok-2", "status": "pending"},
+                {"type": "http-01", "url": format!("{base}/chall/1"), "token": "tok-1", "status": "pending"},
+            ],
+        })
+    }
+
+    fn dns01_only(base: &str) -> serde_json::Value {
+        serde_json::json!({
+            "identifier": {"type": "dns", "value": "example.test"},
+            "status": "pending",
+            "challenges": [
+                {"type": "dns-01", "url": format!("{base}/chall/2"), "token": "tok-2", "status": "pending"},
+            ],
+        })
+    }
+
+    fn already_valid(base: &str) -> serde_json::Value {
+        serde_json::json!({
+            "identifier": {"type": "dns", "value": "example.test"},
+            "status": "valid",
+            "challenges": [
+                {"type": "http-01", "url": format!("{base}/chall/1"), "token": "tok-1", "status": "valid"},
+            ],
+        })
+    }
+
+    /// A CA scripted for one order: its authorization reads `authz`, a poll
+    /// of the order reports `polled`, finalisation issues `issued`, and
+    /// `on_challenge` runs when the client says the HTTP-01 answer is ready.
+    fn order_route(
+        authz: fn(&str) -> serde_json::Value,
+        polled: &'static str,
+        issued: String,
+        on_challenge: impl Fn() + Send + Sync + 'static,
+    ) -> Box<Route> {
+        Box::new(move |method, path, base| {
+            let order = |status: &str| {
+                serde_json::json!({
+                    "status": status,
+                    "authorizations": [format!("{base}/authz/1")],
+                    "finalize": format!("{base}/finalize/1"),
+                    "certificate": format!("{base}/cert/1"),
+                })
+                .to_string()
+            };
+            match (method, path) {
+                ("HEAD", "/nonce") => (200, None, String::new()),
+                ("POST", "/new-order") => (201, Some(format!("{base}/order/1")), order("pending")),
+                ("POST", "/authz/1") => (200, None, authz(base).to_string()),
+                ("POST", "/chall/1") => {
+                    on_challenge();
+                    let challenge = serde_json::json!({
+                        "type": "http-01",
+                        "url": format!("{base}/chall/1"),
+                        "token": "tok-1",
+                        "status": "processing",
+                    });
+                    (200, None, challenge.to_string())
+                }
+                ("POST", "/order/1") => (200, None, order(polled)),
+                ("POST", "/finalize/1") => (200, None, order("valid")),
+                ("POST", "/cert/1") => (200, None, issued.clone()),
+                _ => (
+                    404,
+                    None,
+                    r#"{"type":"urn:ietf:params:acme:error:malformed","detail":"no such resource"}"#
+                        .to_string(),
+                ),
+            }
+        })
+    }
+
+    /// The order flow publishes the HTTP-01 key authorization in the
+    /// challenge store while the CA validates, returns the CA's chain with
+    /// the freshly generated key, and leaves the store empty afterwards.
+    #[tokio::test]
+    async fn issue_certificate_answers_http01_and_returns_the_chain() {
+        install_provider();
+        let store = new_challenge_store();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (issued, _) = self_signed(&["example.test"], None);
+        let (s, sn) = (store.clone(), seen.clone());
+        let route = order_route(pending_http01, "ready", issued.clone(), move || {
+            *sn.lock().unwrap() = s.read().unwrap().get("tok-1").cloned();
+        });
+        let (base, log) = mock_acme(route).await;
+        let account = mock_account(&base).await;
+
+        let (chain, key) = issue_certificate(&account, &["example.test".to_string()], &store)
+            .await
+            .unwrap();
+
+        assert_eq!(chain, issued);
+        assert!(key.starts_with("-----BEGIN PRIVATE KEY-----"), "{key}");
+        let expected = format!("tok-1.{}", account.key_thumbprint());
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(expected.as_str()));
+        assert!(store.read().unwrap().is_empty(), "token left behind");
+        let log = log.lock().unwrap();
+        for step in [
+            "POST /new-order",
+            "POST /chall/1",
+            "POST /finalize/1",
+            "POST /cert/1",
+        ] {
+            assert!(log.iter().any(|l| l == step), "{step} missing: {log:?}");
+        }
+        assert!(!log.iter().any(|l| l == "POST /chall/2"), "{log:?}");
+    }
+
+    /// An authorization that is already valid needs no challenge.
+    #[tokio::test]
+    async fn issue_certificate_skips_already_valid_authorizations() {
+        install_provider();
+        let store = new_challenge_store();
+        let (issued, _) = self_signed(&["example.test"], None);
+        let (base, log) =
+            mock_acme(order_route(already_valid, "ready", issued.clone(), || {})).await;
+        let account = mock_account(&base).await;
+        let (chain, _) = issue_certificate(&account, &["example.test".to_string()], &store)
+            .await
+            .unwrap();
+        assert_eq!(chain, issued);
+        assert!(!log.lock().unwrap().iter().any(|l| l.contains("/chall/")));
+    }
+
+    /// An order the CA marks invalid fails the issuance, and the challenge
+    /// token it published is still removed from the store.
+    #[tokio::test]
+    async fn issue_certificate_cleans_up_tokens_when_the_order_fails() {
+        install_provider();
+        let store = new_challenge_store();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s, p) = (store.clone(), published.clone());
+        let route = order_route(pending_http01, "invalid", String::new(), move || {
+            let present = s.read().unwrap().contains_key("tok-1");
+            p.store(present, std::sync::atomic::Ordering::SeqCst);
+        });
+        let (base, log) = mock_acme(route).await;
+        let account = mock_account(&base).await;
+
+        let err = issue_certificate(&account, &["example.test".to_string()], &store)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ACME order not ready"), "{err:#}");
+        assert!(published.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(store.read().unwrap().is_empty(), "token left behind");
+        assert!(!log.lock().unwrap().iter().any(|l| l.contains("/finalize/")));
+    }
+
+    /// Without an HTTP-01 challenge on offer the proxy cannot validate:
+    /// an error naming that, and nothing published.
+    #[tokio::test]
+    async fn issue_certificate_requires_an_http01_challenge() {
+        install_provider();
+        let store = new_challenge_store();
+        let (base, log) = mock_acme(order_route(dns01_only, "ready", String::new(), || {})).await;
+        let account = mock_account(&base).await;
+        let err = issue_certificate(&account, &["example.test".to_string()], &store)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "No HTTP-01 challenge found");
+        assert!(store.read().unwrap().is_empty());
+        assert!(!log.lock().unwrap().iter().any(|l| l.contains("/chall/")));
+    }
+
+    /// `ensure_certificate` leaves a certificate with time left alone and
+    /// does not contact the CA.
+    #[tokio::test]
+    async fn ensure_certificate_keeps_a_valid_cached_certificate() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = self_signed(&["example.test"], Some(date_in(90)));
+        write_pair(dir.path(), "example.test", &cert, &key);
+        let (base, log) = mock_acme(Box::new(|_, _, _| (500, None, String::new()))).await;
+        let resolver = Arc::new(AcmeCertResolver::new());
+        let service = AcmeService::new(
+            Arc::new(mock_account(&base).await),
+            new_challenge_store(),
+            resolver.clone(),
+            dir.path().to_path_buf(),
+        );
+        service.ensure_certificate("example.test").await.unwrap();
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("example.test.cert.pem")).unwrap(),
+            cert
+        );
+    }
+
+    /// When the CA refuses the order, `ensure_certificate` returns the error
+    /// and neither writes files nor registers a certificate.
+    #[tokio::test]
+    async fn ensure_certificate_propagates_a_refused_order() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (base, log) = mock_acme(Box::new(|method, path, _| match (method, path) {
+            ("HEAD", "/nonce") => (200, None, String::new()),
+            _ => (
+                403,
+                None,
+                r#"{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"policy forbids"}"#
+                    .to_string(),
+            ),
+        }))
+        .await;
+        let resolver = Arc::new(AcmeCertResolver::new());
+        let service = AcmeService::new(
+            Arc::new(mock_account(&base).await),
+            new_challenge_store(),
+            resolver.clone(),
+            dir.path().to_path_buf(),
+        );
+        let err = service.ensure_certificate("new.test").await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("Failed to create ACME order"), "{message}");
+        assert!(message.contains("policy forbids"), "{message}");
+        assert!(log.lock().unwrap().iter().any(|l| l == "POST /new-order"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(resolver.certs.read().unwrap().is_empty());
+    }
+
+    fn le_config() -> LetsEncryptConfig {
+        LetsEncryptConfig {
+            staging: true,
+            email: "ops@example.test".into(),
+            terms_agreed: true,
+        }
+    }
+
+    /// Stored credentials are restored as the same account (same key, same
+    /// ID) without creating a new one.
+    #[tokio::test]
+    async fn get_or_create_account_restores_stored_credentials() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let creds = credentials_json("http://127.0.0.1:9");
+        std::fs::write(
+            dir.path().join("account_credentials.json"),
+            creds.to_string(),
+        )
+        .unwrap();
+        let account = get_or_create_account(&le_config(), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(account.id(), "http://127.0.0.1:9/acct/1");
+        let again: AccountCredentials = serde_json::from_value(creds).unwrap();
+        let again = Account::builder()
+            .unwrap()
+            .from_credentials(again)
+            .await
+            .unwrap();
+        assert_eq!(account.key_thumbprint(), again.key_thumbprint());
+    }
+
+    /// Corrupt stored credentials are an error naming the file's role, not
+    /// a silent new registration.
+    #[tokio::test]
+    async fn get_or_create_account_rejects_corrupt_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("account_credentials.json"), "{not json").unwrap();
+        let err = get_or_create_account(&le_config(), dir.path())
+            .await
+            .err()
+            .expect("corrupt credentials must fail");
+        assert!(
+            err.to_string()
+                .contains("Failed to parse ACME account credentials"),
+            "{err:#}"
+        );
+    }
+
+    /// Hands the renewal task a fixed domain list.
+    struct Domains(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl ConfigManagerTrait for Domains {
+        async fn reload(&self) -> Result<()> {
+            Ok(())
+        }
+        fn get_config(&self) -> Arc<crate::config::Config> {
+            unimplemented!("the renewal task only reads the domain list")
+        }
+        fn update_rules(&self, _: Vec<crate::config::ProxyRule>, _: Vec<String>) -> Result<()> {
+            Ok(())
+        }
+        fn add_route(&self, _: crate::config::ProxyRule) -> Result<()> {
+            Ok(())
+        }
+        fn remove_route(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn register_app_acme_domains(&self, _: Vec<String>) {}
+        fn unregister_app_acme_domain(&self, _: &str) {}
+        fn get_all_acme_domains(&self) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    /// Twelve hours in, the renewal task orders a certificate for the domain
+    /// whose certificate is due, writes the CA's chain to the cache, leaves
+    /// the domain with time left alone, and does not register a chain that
+    /// does not match its key (the scripted CA cannot sign for the CSR).
+    #[tokio::test(start_paused = true)]
+    async fn renewal_task_renews_only_due_certificates() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (fresh, fresh_key) = self_signed(&["fresh.test"], Some(date_in(90)));
+        write_pair(dir.path(), "fresh.test", &fresh, &fresh_key);
+        let (due, due_key) = self_signed(&["due.test"], Some(date_in(10)));
+        write_pair(dir.path(), "due.test", &due, &due_key);
+        let (issued, _) = self_signed(&["due.test"], None);
+
+        let store = new_challenge_store();
+        let (base, log) =
+            mock_acme(order_route(pending_http01, "ready", issued.clone(), || {})).await;
+        let resolver = Arc::new(AcmeCertResolver::new());
+        spawn_renewal_task(
+            Arc::new(mock_account(&base).await),
+            Arc::new(Domains(vec!["fresh.test".into(), "due.test".into()])),
+            dir.path().to_path_buf(),
+            store.clone(),
+            resolver.clone(),
+        );
+
+        // Let the task start its 12-hour timer; nothing happens before it
+        // fires.
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(11 * 3600)).await;
+        assert!(log.lock().unwrap().is_empty());
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+
+        let due_path = dir.path().join("due.test.cert.pem");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::fs::read_to_string(&due_path).unwrap() != issued {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no renewal: {:?}",
+                log
+            );
+            // Small steps: enough for the order poll's back-off, far from
+            // the next 12-hour cycle.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|l| *l == "POST /new-order").count(),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("fresh.test.cert.pem")).unwrap(),
+            fresh
+        );
+        assert!(store.read().unwrap().is_empty());
+        assert!(resolver.certs.read().unwrap().get("due.test").is_none());
+    }
 }

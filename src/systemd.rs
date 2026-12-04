@@ -475,4 +475,50 @@ mod tests {
         assert!(!user.contains("sudo"));
         assert!(user.contains("journalctl --user -u proxy.service -f"));
     }
+
+    /// A port nobody listens on is no conflict, whatever runs on the host:
+    /// the check stops before asking systemd anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_free_port_is_never_a_conflict() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(!listening_ports().contains(&free));
+        assert_eq!(conflicting_instance(&[free]), None);
+        assert_eq!(conflicting_instance(&[]), None);
+    }
+
+    /// A port this test holds is busy, and the scan looks for a soli-proxy
+    /// that systemd runs: only one confirmed by systemd (never this process)
+    /// is reported, with the busy port it was asked about.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_port_is_a_conflict_only_with_a_managed_proxy() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(listening_ports().contains(&port));
+        if let Some(instance) = conflicting_instance(&[port]) {
+            // The host runs a soli-proxy under systemd.
+            assert_eq!(instance.busy_ports, vec![port]);
+            assert_ne!(instance.pid, std::process::id());
+            assert!(instance.unit.ends_with(".service"), "{instance:?}");
+        }
+    }
+
+    /// A test process is not the main process of a systemd unit, so there
+    /// is nothing to warn about its KillMode; a unit that does not exist
+    /// has no main PID.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unmanaged_process_has_no_unit_to_warn_about() {
+        assert_eq!(managed(std::process::id()), None);
+        assert_eq!(unit_kills_apps(), None);
+        assert_eq!(
+            main_pid("soli-proxy-test-no-such-unit-7c1e.service", false),
+            None
+        );
+    }
 }
