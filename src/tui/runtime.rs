@@ -182,9 +182,13 @@ pub fn fmt_uptime(started: SystemTime, now: SystemTime) -> String {
 
 /// `started` as local `YYYY-MM-DD HH:MM:SS`.
 pub fn fmt_started(started: SystemTime) -> String {
-    chrono::DateTime::<chrono::Local>::from(started)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string()
+    match jiff::Timestamp::try_from(started) {
+        Ok(t) => t
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => "?".to_string(),
+    }
 }
 
 #[cfg(test)]

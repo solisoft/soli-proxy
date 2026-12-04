@@ -217,10 +217,11 @@ impl ErrorEntry {
     /// Local wall-clock time of the failure, `HH:MM:SS`; the raw timestamp
     /// when it does not parse.
     pub fn clock(&self) -> String {
-        chrono::DateTime::parse_from_rfc3339(&self.timestamp)
+        self.timestamp
+            .parse::<jiff::Timestamp>()
             .map(|t| {
-                t.with_timezone(&chrono::Local)
-                    .format("%H:%M:%S")
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%H:%M:%S")
                     .to_string()
             })
             .unwrap_or_else(|_| self.timestamp.clone())

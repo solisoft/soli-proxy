@@ -1,7 +1,0 @@
-# cargo-audit exceptions. Each entry needs a reason and should be revisited.
-[advisories]
-ignore = [
-    # chrono is unmaintained (2026-09-14). No known vulnerability; a
-    # replacement (time or jiff) is deferred.
-    "RUSTSEC-2026-0543",
-]

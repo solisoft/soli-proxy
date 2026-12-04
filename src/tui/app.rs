@@ -130,13 +130,13 @@ impl MaintenanceInfo {
 /// `until` (RFC 3339) as local wall-clock time: `14:30`, or `Tue 14:30`
 /// when it is not today.
 pub fn fmt_until(until: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(until) {
+    match until.parse::<jiff::Timestamp>() {
         Ok(t) => {
-            let local = t.with_timezone(&chrono::Local);
-            if local.date_naive() == chrono::Local::now().date_naive() {
-                local.format("%H:%M").to_string()
+            let local = t.to_zoned_datetime(jiff::tz::TimeZone::system());
+            if local.date() == jiff::ZonedDateTime::now().date() {
+                local.strftime("%H:%M").to_string()
             } else {
-                local.format("%a %H:%M").to_string()
+                local.strftime("%a %H:%M").to_string()
             }
         }
         Err(_) => until.to_string(),
@@ -2292,10 +2292,12 @@ impl TuiApp {
                     .collect();
                 // Routes of proxy.conf have no per-app counters: count their
                 // failures of the last minute in the log, by host.
-                let cutoff = chrono::Utc::now() - chrono::Duration::seconds(60);
+                let cutoff = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
                 let mut by_host: HashMap<String, f64> = HashMap::new();
                 for e in &self.errors {
-                    let recent = chrono::DateTime::parse_from_rfc3339(&e.timestamp)
+                    let recent = e
+                        .timestamp
+                        .parse::<jiff::Timestamp>()
                         .is_ok_and(|t| t >= cutoff);
                     if !recent {
                         // Newest first: the rest is older still.

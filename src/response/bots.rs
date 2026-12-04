@@ -389,7 +389,7 @@ pub struct AppBotsPolicy {
 #[derive(Clone, Debug)]
 pub struct Ban {
     pub until: Instant,
-    pub since: chrono::DateTime<chrono::Utc>,
+    pub since: jiff::Timestamp,
     pub reason: String,
 }
 
@@ -573,7 +573,7 @@ impl Bots {
                 let who = shown(&key);
                 tracing::warn!(client = %who, "bots: banned {} for {}s: {}", who, secs, reason);
                 self.banned_total.fetch_add(1, Ordering::Relaxed);
-                chrono::Utc::now()
+                jiff::Timestamp::now()
             }
         };
         bans.insert(
@@ -639,7 +639,7 @@ impl Bots {
 
     pub fn snapshot(&self) -> BotsSnapshot {
         let now = Instant::now();
-        let wall = chrono::Utc::now();
+        let wall = jiff::Timestamp::now();
         let mut bans: Vec<BanInfo> = self
             .bans
             .lock()
@@ -647,11 +647,14 @@ impl Bots {
             .filter(|(_, b)| b.until > now)
             .map(|(ip, b)| {
                 let left = b.until.saturating_duration_since(now);
-                let until = wall + chrono::Duration::from_std(left).unwrap_or_default();
+                let until = jiff::SignedDuration::try_from(left)
+                    .ok()
+                    .and_then(|d| wall.checked_add(d).ok())
+                    .unwrap_or(wall);
                 BanInfo {
                     ip: shown(ip),
-                    since: b.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    until: until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    since: b.since.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    until: until.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
                     reason: b.reason.clone(),
                 }
             })

@@ -76,7 +76,7 @@ impl PortAllocator {
                 app_name: app_name.to_string(),
                 slot: slot.to_string(),
                 port,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: jiff::Timestamp::now().to_string(),
             },
         );
         self.app_slots.insert(key, port);

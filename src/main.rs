@@ -1444,7 +1444,7 @@ async fn run_server(
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tick.tick().await;
-                match config.maintenance.expire_due(chrono::Utc::now()) {
+                match config.maintenance.expire_due(jiff::Timestamp::now()) {
                     Ok(closed) => {
                         for name in closed {
                             if name == "*" {

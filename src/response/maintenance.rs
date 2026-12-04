@@ -185,23 +185,22 @@ pub struct Window {
 }
 
 impl Window {
-    fn until_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn until_time(&self) -> Option<jiff::Timestamp> {
         self.until
             .as_deref()
-            .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
+            .and_then(|u| u.parse::<jiff::Timestamp>().ok())
     }
 
     /// Its end has passed: closed, whatever the state file still says.
-    pub fn expired(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn expired(&self, now: jiff::Timestamp) -> bool {
         self.until_time().is_some_and(|u| u <= now)
     }
 
     /// `Retry-After`: what the window asked for, else the time left before
     /// its end, else the policy's default.
-    fn retry_after(&self, default: u64, now: chrono::DateTime<chrono::Utc>) -> u64 {
+    fn retry_after(&self, default: u64, now: jiff::Timestamp) -> u64 {
         self.retry_after.unwrap_or_else(|| match self.until_time() {
-            Some(u) => (u - now).num_seconds().max(1) as u64,
+            Some(u) => now.duration_until(u).as_secs().max(1) as u64,
             None => default,
         })
     }
@@ -251,17 +250,17 @@ impl Toggle {
                 return Err("message contains control characters".to_string());
             }
         }
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let until = match (self.until.as_deref(), self.for_secs) {
             (Some(_), Some(_)) => return Err("give until or for_secs, not both".to_string()),
             (Some(u), None) => {
-                let t = chrono::DateTime::parse_from_rfc3339(u)
-                    .map_err(|_| format!("until {u:?} is not an RFC 3339 time"))?
-                    .with_timezone(&chrono::Utc);
+                let t = u
+                    .parse::<jiff::Timestamp>()
+                    .map_err(|_| format!("until {u:?} is not an RFC 3339 time"))?;
                 if t <= now {
                     return Err(format!("until {u:?} is in the past"));
                 }
-                if (t - now).num_seconds() as u64 > MAX_WINDOW_SECS {
+                if now.duration_until(t).as_secs() as u64 > MAX_WINDOW_SECS {
                     return Err(format!("until is more than {MAX_WINDOW_SECS} seconds away"));
                 }
                 Some(t)
@@ -270,14 +269,14 @@ impl Toggle {
             (None, Some(secs)) if secs > MAX_WINDOW_SECS => {
                 return Err(format!("for_secs is above {MAX_WINDOW_SECS} seconds"))
             }
-            (None, Some(secs)) => Some(now + chrono::Duration::seconds(secs as i64)),
+            (None, Some(secs)) => Some(now + jiff::SignedDuration::from_secs(secs as i64)),
             (None, None) => None,
         };
         Ok(self.enabled.then(|| Window {
             retry_after: self.retry_after,
             message: self.message.filter(|m| !m.is_empty()),
-            since: Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-            until: until.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            since: Some(now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            until: until.map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
         }))
     }
 }
@@ -391,7 +390,7 @@ impl Maintenance {
 
     /// Close the windows whose end has passed, and persist that. Returns
     /// what it closed: `"*"` for the proxy-wide window, else app names.
-    pub fn expire_due(&self, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<String>> {
+    pub fn expire_due(&self, now: jiff::Timestamp) -> anyhow::Result<Vec<String>> {
         let current = self.state.load();
         let due_global = current.global.as_ref().is_some_and(|w| w.expired(now));
         let due_apps: Vec<String> = current
@@ -510,7 +509,7 @@ pub fn check<B>(
 
     // A window past its end is closed already, even before the expiry task
     // has removed it from the state file.
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let open = |w: &Option<Window>| w.as_ref().filter(|w| !w.expired(now)).cloned();
     let flag_window = Window::default();
     let window = match (open(&state.global), &route) {
@@ -715,7 +714,7 @@ fn truncate(s: &str, max_chars: usize) -> &str {
 fn builtin_page(
     lang: Lang,
     vars: &super::error_pages::PageVars<'_>,
-    until: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<jiff::Timestamp>,
 ) -> String {
     let esc = |s: &str| {
         let mut out = String::new();
@@ -756,8 +755,8 @@ fn builtin_page(
     let eta = match until {
         Some(u) => format!(
             "<div class=\"eta\" data-until=\"{iso}\" data-lang=\"{html_lang}\"><b>{back_at} <span class=\"at\">{utc} UTC</span></b><span class=\"in\"></span></div>",
-            iso = u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            utc = u.format("%H:%M"),
+            iso = u.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            utc = u.strftime("%H:%M"),
         ),
         None => format!("<div class=\"eta\"><b>{back_soon}</b></div>"),
     };
@@ -1058,12 +1057,12 @@ mod tests {
         .into_window()
         .unwrap()
         .unwrap();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         assert!(!w.expired(now));
         assert!((1795..=1800).contains(&w.retry_after(300, now)));
-        assert!(w.expired(now + chrono::Duration::seconds(1801)));
+        assert!(w.expired(now + jiff::SignedDuration::from_secs(1801)));
 
-        let until = (now + chrono::Duration::hours(2)).to_rfc3339();
+        let until = (now + jiff::SignedDuration::from_hours(2)).to_string();
         let w = Toggle {
             enabled: true,
             until: Some(until),
@@ -1097,7 +1096,7 @@ mod tests {
             },
             Toggle {
                 enabled: true,
-                until: Some((now + chrono::Duration::hours(1)).to_rfc3339()),
+                until: Some((now + jiff::SignedDuration::from_hours(1)).to_string()),
                 for_secs: Some(60),
                 ..Default::default()
             },
@@ -1112,13 +1111,13 @@ mod tests {
         let path = dir.path().join("run/maintenance.json");
         let m = Maintenance::default();
         m.persist_to(&path).unwrap();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let ended = Window {
-            until: Some((now - chrono::Duration::seconds(5)).to_rfc3339()),
+            until: Some((now - jiff::SignedDuration::from_secs(5)).to_string()),
             ..Default::default()
         };
         let running = Window {
-            until: Some((now + chrono::Duration::hours(1)).to_rfc3339()),
+            until: Some((now + jiff::SignedDuration::from_hours(1)).to_string()),
             ..Default::default()
         };
         m.set_app("old", Some(ended.clone())).unwrap();
@@ -1171,9 +1170,7 @@ mod tests {
             request_id: "abc",
             ..Default::default()
         };
-        let until = chrono::DateTime::parse_from_rfc3339("2026-10-06T14:30:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let until: jiff::Timestamp = "2026-10-06T14:30:00Z".parse().unwrap();
         let fr = builtin_page(Lang::Fr, &vars, Some(until));
         assert!(fr.contains("<html lang=\"fr\">"));
         assert!(fr.contains("On revient très vite"));

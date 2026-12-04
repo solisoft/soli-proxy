@@ -3544,7 +3544,7 @@ impl AppManager {
             };
             instance.pid = Some(pid);
             instance.status = InstanceStatus::Running;
-            instance.last_started = Some(chrono::Utc::now().to_rfc3339());
+            instance.last_started = Some(jiff::Timestamp::now().to_string());
             self.publish_routes(&apps);
         }
 

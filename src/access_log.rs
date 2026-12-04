@@ -569,7 +569,7 @@ mod tests {
     const NOW: Duration = Duration::from_millis(1_790_858_096_789);
 
     #[test]
-    fn dates_match_chrono() {
+    fn dates_match_jiff() {
         for secs in [
             0i64,
             951_782_400,
@@ -583,9 +583,9 @@ mod tests {
                 write_rfc3339(&mut b, Duration::from_secs(secs as u64));
                 String::from_utf8(b).unwrap()
             };
-            let theirs = chrono::DateTime::from_timestamp(secs, 0)
+            let theirs = jiff::Timestamp::from_second(secs)
                 .unwrap()
-                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
                 .to_string();
             assert_eq!(ours, theirs);
             let ours = {
@@ -593,9 +593,9 @@ mod tests {
                 write_clf_time(&mut b, Duration::from_secs(secs as u64));
                 String::from_utf8(b).unwrap()
             };
-            let theirs = chrono::DateTime::from_timestamp(secs, 0)
+            let theirs = jiff::Timestamp::from_second(secs)
                 .unwrap()
-                .format("%d/%b/%Y:%H:%M:%S +0000")
+                .strftime("%d/%b/%Y:%H:%M:%S +0000")
                 .to_string();
             assert_eq!(ours, theirs);
         }

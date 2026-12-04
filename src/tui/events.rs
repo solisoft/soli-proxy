@@ -147,7 +147,7 @@ impl EventFeed {
         }
         self.journal.push_back(JournalEntry {
             at,
-            clock: chrono::Local::now().format("%H:%M:%S").to_string(),
+            clock: jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string(),
             app: app.to_string(),
             text,
             kind,
