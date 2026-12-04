@@ -636,4 +636,88 @@ mod tests {
         assert!(!cb.is_available(url1));
         assert!(cb.is_available(url2)); // url2 unaffected
     }
+
+    /// Prewarmed targets are listed before any request, closed and with no
+    /// failures; prewarming again keeps the state a target has reached.
+    #[test]
+    fn prewarm_registers_targets_without_touching_their_state() {
+        let cb = CircuitBreaker::new(test_config());
+        cb.prewarm(["http://a:1", "http://b:2"]);
+        let states = cb.get_states();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states["http://a:1"].state, "closed");
+        assert_eq!(states["http://a:1"].consecutive_failures, 0);
+
+        for _ in 0..3 {
+            cb.record_failure("http://a:1");
+        }
+        cb.prewarm(["http://a:1"]);
+        assert_eq!(cb.get_states()["http://a:1"].state, "open");
+    }
+
+    /// `get_states` reports a breaker waiting on its probe as `half_open`,
+    /// and a health-check verdict alongside.
+    #[test]
+    fn states_report_half_open_and_health() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            recovery_timeout: Duration::from_millis(10),
+            success_threshold: 2,
+            failure_status_codes: vec![502],
+        };
+        let cb = CircuitBreaker::new(config);
+        let url = "http://backend:8080";
+        cb.record_failure(url);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cb.is_available(url)); // takes the probe: half-open
+        cb.set_health(url, Health::Down);
+        let info = &cb.get_states()[url];
+        assert_eq!(info.state, "half_open");
+        assert_eq!(info.health.as_deref(), Some("down"));
+
+        cb.set_health(url, Health::Up);
+        assert_eq!(cb.get_states()[url].health.as_deref(), Some("up"));
+    }
+
+    /// `reset_target` closes one open breaker and leaves the others, and is
+    /// a no-op for a closed or unknown target.
+    #[test]
+    fn reset_target_closes_only_that_target() {
+        let cb = CircuitBreaker::new(test_config());
+        for url in ["http://a:1", "http://b:2"] {
+            for _ in 0..3 {
+                cb.record_failure(url);
+            }
+            assert!(!cb.is_available(url));
+        }
+        cb.reset_target("http://a:1");
+        assert!(cb.is_available("http://a:1"));
+        assert_eq!(cb.get_states()["http://a:1"].consecutive_failures, 0);
+        assert!(!cb.is_available("http://b:2"));
+
+        cb.reset_target("http://a:1"); // already closed
+        cb.reset_target("http://nowhere:9");
+        assert!(cb.is_available("http://a:1"));
+        assert!(!cb.get_states().contains_key("http://nowhere:9"));
+    }
+
+    /// `reset` closes every breaker but leaves health verdicts alone: a
+    /// target its check found down stays unavailable.
+    #[test]
+    fn reset_closes_everything_and_keeps_health() {
+        let cb = CircuitBreaker::new(test_config());
+        for _ in 0..3 {
+            cb.record_failure("http://a:1");
+        }
+        cb.set_health("http://a:1", Health::Down);
+        cb.reset();
+        let info = &cb.get_states()["http://a:1"];
+        assert_eq!(info.state, "closed");
+        assert_eq!(info.consecutive_failures, 0);
+        // Still down by its health check, which outranks a closed breaker.
+        assert_eq!(cb.health("http://a:1"), Health::Down);
+        assert!(!cb.is_available("http://a:1"));
+        cb.set_health("http://a:1", Health::Up);
+        assert!(cb.is_available("http://a:1"));
+    }
 }

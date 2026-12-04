@@ -1533,4 +1533,92 @@ request_id_header = ""
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         drop(client.await.unwrap());
     }
+
+    /// An IPv4-mapped IPv6 range of /96 or more is the IPv4 range it maps:
+    /// it matches the plain and the mapped spelling of its addresses.
+    #[test]
+    fn a_mapped_ipv6_range_is_its_ipv4_range() {
+        let t = TrustedProxies::parse(&["::ffff:10.0.0.0/104"]).unwrap();
+        assert!(t.contains(ip("10.1.2.3")));
+        assert!(t.contains(ip("::ffff:10.200.0.1")));
+        assert!(!t.contains(ip("11.0.0.1")));
+    }
+
+    /// Forwarded entries with a malformed port or bracket tail are not
+    /// addresses (the walk stops at the last good hop), and a header field
+    /// that is not UTF-8 stops it too.
+    #[test]
+    fn malformed_forwarded_entries_stop_the_walk() {
+        let cfg = trusted(&["10.0.0.0/8"]);
+        for bad in [
+            "1.2.3.4:",
+            "1.2.3.4:123456",
+            "1.2.3.4:http",
+            "[2001:db8::1]x",
+            "[2001:db8::1]:http",
+        ] {
+            let c = ClientInfo::resolve(ip("10.0.0.1"), &xff(&[bad, "10.0.0.9"]), &cfg);
+            assert_eq!(c.ip, ip("10.0.0.9"), "{bad}");
+        }
+        let mut h = xff(&["1.2.3.4"]);
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        let c = ClientInfo::resolve(ip("10.0.0.1"), &h, &cfg);
+        assert_eq!(c.ip, ip("10.0.0.1"));
+    }
+
+    /// The edge keys serialize to what they were read from: a PROXY protocol
+    /// mode shared by both listeners as one value, split ones as a table,
+    /// and the real-IP header by name.
+    #[test]
+    fn config_keys_serialize_back_to_what_was_read() {
+        #[derive(Serialize, Deserialize)]
+        struct T {
+            #[serde(flatten)]
+            edge: EdgeConfig,
+        }
+        for src in [
+            "trusted_proxies = [\"10.0.0.0/8\"]\nproxy_protocol = \"v2\"\n",
+            "trusted_proxies = [\"10.0.0.1\"]\nproxy_protocol = { http = \"v1\", https = \"v2\" }\n\
+             real_ip_header = \"X-Real-IP\"\n",
+            "real_ip_header = \"X-Forwarded-For\"\nrequest_id_header = \"X-Trace-Id\"\n",
+        ] {
+            let t: T = toml::from_str(src).unwrap();
+            let written = toml::to_string(&t).unwrap();
+            let back: T = toml::from_str(&written).unwrap();
+            assert_eq!(back.edge, t.edge, "{src} -> {written}");
+        }
+        let t: T = toml::from_str("proxy_protocol = { http = \"v1\", https = \"v2\" }").unwrap();
+        let written = toml::to_string(&t).unwrap();
+        assert!(written.contains("http = \"v1\""), "{written}");
+        assert!(written.contains("https = \"v2\""), "{written}");
+    }
+
+    /// `request_id_header` refuses names that are not header names and the
+    /// framing, routing and credential headers the proxy must not stamp.
+    #[test]
+    fn request_id_header_refuses_reserved_names() {
+        #[derive(Deserialize)]
+        struct T {
+            #[serde(flatten)]
+            edge: EdgeConfig,
+        }
+        for bad in [
+            "Cookie",
+            "Authorization",
+            "Transfer-Encoding",
+            "X-Real-IP",
+            "not a name",
+        ] {
+            let src = format!("request_id_header = {bad:?}");
+            assert!(toml::from_str::<T>(&src).is_err(), "{bad}");
+        }
+        let t: T = toml::from_str("request_id_header = \" X-Trace-Id \"").unwrap();
+        assert_eq!(
+            t.edge.request_id_header.0.as_ref().map(|n| n.as_str()),
+            Some("x-trace-id")
+        );
+    }
 }
