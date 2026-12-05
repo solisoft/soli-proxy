@@ -31,7 +31,10 @@ fn cached(runtimes: &Path, version: &str, age: Duration) -> PathBuf {
     let dir = runtimes.join(format!("v{version}"));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("soli-linux-amd64");
-    std::fs::copy("/bin/sleep", &exe).unwrap();
+    // bash, not sleep: a multicall coreutils (uutils, as on GitHub's
+    // runners) picks its command from its own name, and as
+    // `soli-linux-amd64` it exits at once.
+    std::fs::copy("/bin/bash", &exe).unwrap();
     let t = SystemTime::now() - age;
     let times = std::fs::FileTimes::new().set_modified(t).set_accessed(t);
     std::fs::File::open(&exe).unwrap().set_times(times).unwrap();
@@ -73,10 +76,13 @@ async fn unneeded_cached_interpreters_are_pruned() {
     cached(&runtimes, "2.4.1", MONTH); // nobody
     cached(&runtimes, "3.0.0", Duration::from_secs(3600)); // just downloaded
     let running = cached(&runtimes, "2.10.0", MONTH);
+    // `; :` keeps bash from exec'ing sleep in its place: the process must
+    // stay the cached binary.
     let mut process = std::process::Command::new(&running)
-        .arg("60")
+        .args(["-c", "sleep 60; :"])
         .spawn()
         .unwrap();
+    assert!(process.try_wait().unwrap().is_none(), "exited at once");
 
     let config =
         Arc::new(ConfigManager::new(dir.path().join("proxy.conf").to_str().unwrap()).unwrap());
