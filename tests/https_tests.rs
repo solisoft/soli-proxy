@@ -5,6 +5,8 @@
 //! certificate (the same `TlsManager` path `main` takes) in front of a raw-TCP
 //! backend.
 
+mod common;
+
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -74,8 +76,8 @@ impl Drop for Proxy {
 async fn start_proxy(conf: &str, tls_extra: &str, toml_extra: &str) -> Proxy {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let http = portpicker::pick_unused_port().unwrap();
-    let https = portpicker::pick_unused_port().unwrap();
+    let http = crate::common::unique_port();
+    let https = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(

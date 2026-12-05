@@ -3,6 +3,8 @@
 //! real proxy (and, where needed, its admin API) in front of a small raw-TCP
 //! backend.
 
+mod common;
+
 use soli_proxy::admin::{run_admin_server, AdminState};
 use soli_proxy::app::{AppManager, PortManager};
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
@@ -129,8 +131,8 @@ async fn wait_for(port: u16) {
 async fn start_proxy(conf: &str, toml_extra: &str, sites: Option<&std::path::Path>) -> Proxy {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
-    let admin_port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
+    let admin_port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(
@@ -398,7 +400,7 @@ fn error_pages_dir() -> TempDir {
 #[tokio::test]
 async fn proxy_errors_get_the_custom_page_backend_errors_keep_theirs() {
     let backend = spawn_backend().await;
-    let dead = portpicker::pick_unused_port().unwrap();
+    let dead = crate::common::unique_port();
     let pages = error_pages_dir();
     let proxy = start_proxy(
         &format!(

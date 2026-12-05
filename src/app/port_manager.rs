@@ -339,14 +339,18 @@ mod tests {
         assert!(err.to_string().contains("No available ports"), "{err}");
         drop(busy);
 
+        // Not the port just released: a test running alongside may be
+        // handed it by its own bind(:0) at once. portpicker draws outside
+        // the range the kernel hands out that way.
+        let free = portpicker::pick_unused_port().unwrap();
         assert_eq!(
             allocator
-                .allocate_with_range("app1", "blue", port, port)
+                .allocate_with_range("app1", "blue", free, free)
                 .unwrap(),
-            port
+            free
         );
         assert!(allocator
-            .allocate_with_range("app1", "green", port, port)
+            .allocate_with_range("app1", "green", free, free)
             .is_err());
     }
 }

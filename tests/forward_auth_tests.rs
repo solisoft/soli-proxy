@@ -3,6 +3,8 @@
 //! decides on the `Cookie` it is shown — the way oauth2-proxy, Authelia or
 //! Authentik do.
 
+mod common;
+
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::{
     new_challenge_store, new_metrics, ConfigManager, ProxyServer, ShutdownCoordinator,
@@ -149,7 +151,7 @@ impl Drop for Proxy {
 async fn start_proxy(conf: &str, toml_extra: &str) -> Proxy {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(

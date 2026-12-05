@@ -3,6 +3,8 @@
 //! proxy on a free port in front of a raw-TCP backend that reports the request
 //! heads it receives, and talks to the proxy with raw bytes.
 
+mod common;
+
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::config::LoggingConfig;
 use soli_proxy::{
@@ -107,7 +109,7 @@ async fn start_proxy(conf: &str, server_extra: &str, scripts: &[(&str, &str)]) -
     for (name, src) in scripts {
         std::fs::write(scripts_dir.join(name), src).unwrap();
     }
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(

@@ -5,6 +5,8 @@
 //! prefix mounts, deflate HTML rewriting, and WebSocket tunnels to pushed
 //! domains, TLS backends and backends that fail the upgrade.
 
+mod common;
+
 use flate2::write::DeflateEncoder;
 use soli_proxy::app::external::ExternalRoutes;
 use soli_proxy::app::{AppAuth, AppManager, PortManager};
@@ -206,7 +208,7 @@ async fn start_proxy(
     }
     let sites = dir.path().join("sites");
     std::fs::create_dir_all(&sites).unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     let tls = if toml_extra.contains("[tls]") {

@@ -3,6 +3,8 @@
 //! proxy on a free port in front of a minimal raw-TCP backend, and talks to it
 //! with raw bytes where an HTTP client would normalise the attack away.
 
+mod common;
+
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::{
     new_challenge_store, new_metrics, ConfigManager, LuaEngine, ProxyServer, ShutdownCoordinator,
@@ -116,7 +118,7 @@ async fn start_proxy(conf: &str, toml_extra: &str, scripts: &[(&str, &str)]) -> 
     for (name, src) in scripts {
         std::fs::write(scripts_dir.join(name), src).unwrap();
     }
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(

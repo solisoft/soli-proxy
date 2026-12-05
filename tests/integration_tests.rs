@@ -1,3 +1,5 @@
+mod common;
+
 use soli_proxy::config::{ConfigManager, RuleMatcher};
 use tempfile::tempdir;
 
@@ -1340,7 +1342,7 @@ mod route_script_e2e_tests {
         )
         .unwrap();
 
-        let proxy_port = portpicker::pick_unused_port().unwrap();
+        let proxy_port = crate::common::unique_port();
         let conf_path = dir.path().join("proxy.conf");
         std::fs::write(
             &conf_path,
@@ -1492,7 +1494,7 @@ mod auth_exempt_e2e_tests {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let backend_port = spawn_ok_backend().await;
-        let proxy_port = portpicker::pick_unused_port().unwrap();
+        let proxy_port = crate::common::unique_port();
         let dir = tempdir().unwrap();
         let conf_path = dir.path().join("proxy.conf");
 
@@ -1609,7 +1611,7 @@ mod admin_tests {
         let toml_path = temp_dir.path().join("config.toml");
 
         std::fs::write(&config_path, proxy_conf_content).unwrap();
-        let port = portpicker::pick_unused_port().unwrap_or(19090);
+        let port = crate::common::unique_port();
         std::fs::write(
             &toml_path,
             format!("[admin]\nenabled = true\nbind = \"127.0.0.1:{}\"\n", port),
@@ -2166,7 +2168,7 @@ mod admin_tests {
         let toml_path = temp_dir.path().join("config.toml");
 
         std::fs::write(&config_path, "default -> http://localhost:3000\n").unwrap();
-        let port = portpicker::pick_unused_port().unwrap_or(19091);
+        let port = crate::common::unique_port();
         std::fs::write(
             &toml_path,
             format!(

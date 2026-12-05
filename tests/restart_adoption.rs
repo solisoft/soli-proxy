@@ -6,6 +6,8 @@
 //! The app is `python3 -m http.server`; the test is skipped where there is no
 //! python3.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,9 +24,9 @@ struct Installation {
 impl Installation {
     fn new() -> Self {
         let dir = tempfile::TempDir::new().unwrap();
-        let http = portpicker::pick_unused_port().unwrap();
-        let https = portpicker::pick_unused_port().unwrap();
-        let admin = portpicker::pick_unused_port().unwrap();
+        let http = crate::common::unique_port();
+        let https = crate::common::unique_port();
+        let admin = crate::common::unique_port();
         // Slot ports, clear of the proxy's own listeners and of every other
         // installation in this binary: the tests run in parallel, and two
         // proxies given the same range would each find the other's app on

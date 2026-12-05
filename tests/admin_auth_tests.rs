@@ -5,6 +5,8 @@
 //! / `ADMIN_PASSWORD_HASH`, which are process-wide. Setting them here cannot
 //! leak into the unauthenticated `admin_tests` harness in another binary.
 
+mod common;
+
 use soli_proxy::admin::{run_admin_server, AdminState};
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::config::ConfigManager;
@@ -31,7 +33,7 @@ async fn start_admin() -> (u16, Arc<ConfigManager>) {
     let toml_path = temp_dir.path().join("config.toml");
 
     std::fs::write(&config_path, "default -> http://localhost:3000\n").unwrap();
-    let port = portpicker::pick_unused_port().unwrap_or(19095);
+    let port = crate::common::unique_port();
     std::fs::write(
         &toml_path,
         format!(

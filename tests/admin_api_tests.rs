@@ -8,6 +8,8 @@
 //! the whole test binary runs from a private temporary directory: nothing is
 //! written next to the sources.
 
+mod common;
+
 use serde_json::{json, Value};
 use soli_proxy::admin::{run_admin_server, AdminState};
 use soli_proxy::app::{AppManager, PortManager};
@@ -92,8 +94,8 @@ async fn start(opts: Opts<'_>) -> Admin {
     hermetic_cwd();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
-    let proxy_port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
+    let proxy_port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, opts.conf).unwrap();
     let toml = format!(
@@ -1637,7 +1639,7 @@ async fn an_unauthenticated_admin_api_refuses_a_public_bind() {
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("proxy.conf");
     std::fs::write(&conf, "").unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     std::fs::write(
         dir.path().join("config.toml"),
         format!("[admin]\nenabled = true\nbind = \"0.0.0.0:{port}\"\n"),

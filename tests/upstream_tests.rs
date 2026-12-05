@@ -3,6 +3,8 @@
 //! trailers, Unix sockets, upstream TLS options and per-route timeouts. Each
 //! test starts a real proxy on a free port in front of real hyper backends.
 
+mod common;
+
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -146,7 +148,7 @@ impl Drop for Proxy {
 async fn start_proxy(conf: &str, toml_extra: &str) -> Proxy {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(

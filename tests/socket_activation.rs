@@ -6,6 +6,8 @@
 //! `systemd-socket-activate` stands in for systemd: it binds the ports, then
 //! execs the proxy with the sockets as fd 3 and 4. Skipped where it is absent.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -43,9 +45,9 @@ fn the_proxy_serves_on_sockets_systemd_passed() {
     };
     let dir = tempfile::TempDir::new().unwrap();
     let root = dir.path();
-    let http = portpicker::pick_unused_port().unwrap();
-    let https = portpicker::pick_unused_port().unwrap();
-    let admin = portpicker::pick_unused_port().unwrap();
+    let http = crate::common::unique_port();
+    let https = crate::common::unique_port();
+    let admin = crate::common::unique_port();
     std::fs::write(root.join("proxy.conf"), "").unwrap();
     std::fs::create_dir_all(root.join("sites")).unwrap();
     std::fs::write(

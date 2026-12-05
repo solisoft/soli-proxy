@@ -2,6 +2,8 @@
 //! global and per-route, on static routes and on cluster-pushed domains — and
 //! for retries across a pushed domain's instances.
 
+mod common;
+
 use soli_proxy::app::external::ExternalRoutes;
 use soli_proxy::app::{AppManager, PortManager};
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
@@ -85,7 +87,7 @@ async fn start_proxy(
     }
     let sites = dir.path().join("sites");
     std::fs::create_dir_all(&sites).unwrap();
-    let port = portpicker::pick_unused_port().unwrap();
+    let port = crate::common::unique_port();
     let conf_path = dir.path().join("proxy.conf");
     std::fs::write(&conf_path, conf).unwrap();
     std::fs::write(
