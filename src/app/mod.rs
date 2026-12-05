@@ -14,6 +14,7 @@ use url::Url;
 pub mod deployment;
 pub mod external;
 pub mod port_manager;
+pub mod soli_cache;
 
 use crate::circuit_breaker::SharedCircuitBreaker;
 use crate::metrics::Metrics as AppMetrics;
@@ -855,6 +856,9 @@ pub struct AppManager {
     /// Empty by default, and an empty table changes no behaviour anywhere.
     pub external_routes: Arc<external::ExternalRouteTable>,
     restart_trigger_poll_secs: u64,
+    /// `[apps] prune_soli_cache`: remove unneeded interpreters from soli's
+    /// cache once a week (see [`soli_cache`]).
+    prune_soli_cache: bool,
     /// `[apps] idle_timeout` from `config.toml`: the sleep threshold for apps
     /// whose `app.infos` does not set one. `0` (the default) disables it.
     default_idle_timeout: u64,
@@ -1927,6 +1931,7 @@ impl AppManager {
             restart_triggers: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             restart_trigger_file: cfg.apps.restart_trigger_file(),
             restart_trigger_poll_secs: cfg.apps.restart_trigger_poll_secs(),
+            prune_soli_cache: cfg.apps.prune_soli_cache(),
             default_idle_timeout: cfg.apps.idle_timeout(dev_mode),
             activity: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: std::time::Instant::now(),
@@ -4385,6 +4390,87 @@ impl AppManager {
         self.mark_asleep(app_name, 0);
         tracing::info!("{} put to sleep on request", app_name);
         Ok(())
+    }
+
+    /// Remove from soli's interpreter cache every version no app needs: see
+    /// [`soli_cache`]. Each native app's cache is pruned keeping the exact
+    /// pins of the apps that share it, the versions running processes were
+    /// started from, and the last week's downloads.
+    pub async fn prune_soli_cache(&self) -> Vec<soli_cache::Removed> {
+        let mut caches: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for app in self.list_apps().await {
+            let Some(runtimes) = self.deployment_manager.soli_runtimes_dir(&app) else {
+                continue;
+            };
+            let keep = caches.entry(runtimes).or_default();
+            // Canonical, as soli sees it: a site is often a symlink to the
+            // release it serves, whose own soli.toml decides.
+            let dir = app.path.canonicalize().unwrap_or_else(|_| app.path.clone());
+            if let Some(version) = soli_cache::pin_for(&dir) {
+                keep.insert(version);
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let keep_newer_than = SystemTime::now() - soli_cache::KEEP_DOWNLOADS_FOR;
+            let mut removed = Vec::new();
+            for (runtimes, mut keep) in caches {
+                if !runtimes.is_dir() {
+                    continue;
+                }
+                keep.extend(soli_cache::versions_in_use(&runtimes));
+                removed.extend(soli_cache::prune_runtimes(
+                    &runtimes,
+                    &keep,
+                    keep_newer_than,
+                ));
+            }
+            removed
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Prune soli's interpreter cache once a week. The last prune is
+    /// stamped in `run/`, so restarting the proxy keeps the pace instead of
+    /// pruning at every start; the stamp is checked hourly.
+    pub fn spawn_soli_cache_pruner(&self) {
+        if !self.prune_soli_cache {
+            tracing::info!("Soli cache pruning disabled ([apps] prune_soli_cache = false)");
+            return;
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            // Out of the way of startup, which spawns every app.
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            let stamp = Path::new(soli_cache::STAMP_FILE);
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                if !soli_cache::prune_due(stamp, SystemTime::now()) {
+                    continue;
+                }
+                let removed = manager.prune_soli_cache().await;
+                for r in &removed {
+                    tracing::info!(
+                        "Soli cache: removed {} from {} ({} MB), pinned by no app",
+                        r.version,
+                        r.dir.display(),
+                        r.bytes / (1024 * 1024)
+                    );
+                }
+                if !removed.is_empty() {
+                    let total: u64 = removed.iter().map(|r| r.bytes).sum();
+                    tracing::info!(
+                        "Soli cache: {} version(s) removed, {} MB freed",
+                        removed.len(),
+                        total / (1024 * 1024)
+                    );
+                }
+                if let Err(e) = soli_cache::mark_pruned(stamp) {
+                    tracing::warn!("Could not record the soli cache prune: {}", e);
+                }
+            }
+        });
     }
 
     /// Check for idle apps every 30 seconds. A no-op unless some app opted

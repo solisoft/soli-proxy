@@ -1600,6 +1600,7 @@ async fn run_server(
             m.spawn_process_exit_monitor();
             m.spawn_restart_trigger_watcher();
             m.spawn_idle_reaper();
+            m.spawn_soli_cache_pruner();
             Some(Arc::new(m))
         }
         Err(e) => {

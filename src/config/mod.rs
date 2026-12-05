@@ -121,6 +121,10 @@ pub struct AppsTomlConfig {
     /// `false` (apps keep running and the next proxy adopts them), except in
     /// `--dev` where it defaults to `true`. Accessor: `stop_on_shutdown`.
     pub stop_on_shutdown: Option<bool>,
+    /// Remove, once a week, the interpreters soli downloaded for exact pins
+    /// that no app needs any more (default true). Accessor:
+    /// `prune_soli_cache`.
+    pub prune_soli_cache: Option<bool>,
 }
 
 /// Default name of the per-site deploy trigger file.
@@ -144,6 +148,12 @@ impl AppsTomlConfig {
     pub fn restart_trigger_poll_secs(&self) -> u64 {
         self.restart_trigger_poll_secs
             .unwrap_or(DEFAULT_RESTART_TRIGGER_POLL_SECS)
+    }
+
+    /// Whether soli's interpreter cache is pruned weekly. On unless set to
+    /// `false`.
+    pub fn prune_soli_cache(&self) -> bool {
+        self.prune_soli_cache.unwrap_or(true)
     }
 
     /// Fleet-wide idle threshold, in seconds. `0` means apps never sleep.
@@ -1327,6 +1337,10 @@ burst_size = 2000
 # Detected by polling (inotify cannot see through the symlinks in sites/).
 # restart_trigger_file = "restart.txt"
 # restart_trigger_poll_secs = 2   # 0 disables the trigger entirely
+# Once a week, remove from soli's cache (~/.cache/soli/runtimes of each app's
+# user) the interpreters no app pins exactly any more, keeping those in use
+# and the last week's downloads. Default true.
+# prune_soli_cache = false
 # idle_timeout = 300              # scale to zero: seconds idle before an app is
 #                                 # stopped and restarted on demand (default 300,
 #                                 # 3600 under --dev; 0 = never); per-app

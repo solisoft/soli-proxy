@@ -1618,6 +1618,42 @@ impl DeploymentManager {
         Ok(())
     }
 
+    /// The `HOME` a native app is started with.
+    ///
+    /// It must belong to the uid the child runs as, not to the proxy. The
+    /// proxy typically runs as root (HOME=/root) and drops privileges, so
+    /// copying its own HOME pointed the app at a directory it cannot read —
+    /// breaking every `~`-resolved path soli uses, including the
+    /// pinned-interpreter cache.
+    fn app_home(&self, app: &AppInfo) -> Result<String> {
+        match app.config.user.as_ref().or(self.default_user.as_ref()) {
+            Some(user) => resolve_home(user),
+            None => Ok(std::env::var("HOME").unwrap_or_default()),
+        }
+    }
+
+    /// Where soli keeps the interpreters a native app's pin downloads: the
+    /// directory soli derives from the environment the app is started with
+    /// (`$XDG_CACHE_HOME/soli/runtimes`, passed through from the proxy, else
+    /// `$HOME/.cache/soli/runtimes`). `None` for a container, whose cache is
+    /// inside its own filesystem, and when there is no home to look in.
+    pub(crate) fn soli_runtimes_dir(&self, app: &AppInfo) -> Option<PathBuf> {
+        if app.config.docker_image.is_some() {
+            return None;
+        }
+        let cache = match std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            Some(xdg) => PathBuf::from(xdg),
+            None => {
+                let home = self.app_home(app).ok().filter(|h| !h.is_empty())?;
+                PathBuf::from(home).join(".cache")
+            }
+        };
+        Some(cache.join("soli").join("runtimes"))
+    }
+
     /// How a native slot is started: command, environment and user. Shared
     /// by the spawn and by adoption, which keeps a running process only while
     /// this has not changed.
@@ -1627,16 +1663,7 @@ impl DeploymentManager {
 
         let user = app.config.user.as_ref().or(self.default_user.as_ref());
         let group = app.config.group.as_ref().or(self.default_group.as_ref());
-
-        // `HOME` must belong to the uid the child runs as, not to the proxy.
-        // The proxy typically runs as root (HOME=/root) and drops privileges
-        // below, so copying its own HOME pointed the app at a directory it
-        // cannot read — breaking every `~`-resolved path soli uses, including
-        // the pinned-interpreter cache.
-        let home = match user {
-            Some(user) => resolve_home(user)?,
-            None => std::env::var("HOME").unwrap_or_default(),
-        };
+        let home = self.app_home(app)?;
 
         let mut env: Vec<(String, String)> = vec![
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),

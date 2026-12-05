@@ -1719,6 +1719,21 @@ Two things to get right on a server:
   will each download their own copy. Point `XDG_CACHE_HOME` at a shared
   directory readable by all of them to avoid that.
 
+**The cache is pruned weekly.** Soli never removes an interpreter it has
+downloaded, at 65-80 MB each. Once a week the proxy goes through each native
+app's cache (`$XDG_CACHE_HOME/soli/runtimes`, else
+`~/.cache/soli/runtimes` of the app's user). It removes every version except:
+
+- a version an app sharing that cache pins exactly (`"=X"`; a minimum such as
+  `">=X"` downloads nothing);
+- a version a running process was started from;
+- a version downloaded in the last week.
+
+A removed version that is needed again is downloaded again at the app's next
+start. Each removal is logged. The date of the last prune is kept in
+`run/soli_cache_pruned`, so restarting the proxy does not reset the weekly
+schedule. To turn pruning off, set `[apps] prune_soli_cache = false`.
+
 ### Variable substitution
 
 `start_script` supports two placeholders, replaced before the process is launched:
