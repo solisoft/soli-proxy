@@ -2242,7 +2242,12 @@ impl AppManager {
         let mut route = self.serving_route(host, StaticRoute::None);
         if let Some(ref r) = route {
             r.activity.store(self.now_ms(), Ordering::Relaxed);
-            if r.target.is_none() && (self.is_asleep(&r.app) || self.is_waking(&r.app)) {
+            // Waking, the route already has a target: a wake starts the app
+            // on its current slot, and the route points at that slot's port
+            // as soon as the process has a PID — before it listens. Only the
+            // end of the wake says the port answers; a request sent there
+            // sooner was refused and answered 502.
+            if self.is_waking(&r.app) || (r.target.is_none() && self.is_asleep(&r.app)) {
                 match self.wake(&r.app).await {
                     // Woken and healthy: this request is the one that woke
                     // it, and it should be served, not told 421.
@@ -3423,9 +3428,10 @@ impl AppManager {
         // its idle clock restarts so the reaper does not stop it again at once.
         // Only the deploy holding the lock gets here, so it is said once.
         //
-        // Until this deploy returns, the app is `waking`: it has no process
-        // or no healthy one yet, so the route has no target, and a request
-        // arriving now must be held until the switch, not answered 421.
+        // Until this deploy returns, the app is `waking`: it has no process,
+        // or one that may not listen yet even though the route already
+        // points at its port, and a request arriving now must be held until
+        // the switch, not answered 421 or sent to a closed port.
         let was_asleep = {
             let mut asleep = self.asleep.lock();
             let was = asleep.remove(app_name);
@@ -7174,6 +7180,46 @@ health_check = "/status"
         assert!(!manager.is_asleep("down.example.com"));
         assert!(!manager.is_waking("down.example.com"));
         assert!(manager.is_quarantined("down.example.com"));
+    }
+
+    /// A request during a wake waits for its end, even once the route points
+    /// at the slot: the wake starts the app on its current slot, which has a
+    /// PID (and so a target) before it listens. Forwarded at once, such a
+    /// request met a closed port and was answered 502.
+    #[tokio::test]
+    async fn a_request_during_a_wake_waits_for_it_to_finish() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "waking.example.com";
+        site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\ndomain = \"{name}\"\n"),
+        );
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+
+        // Mid-wake: the process is started, its port published, not healthy.
+        manager.waking.lock().insert(name.into());
+        mark_running(&manager, name).await;
+        assert!(manager
+            .serving_route(name, StaticRoute::None)
+            .unwrap()
+            .target
+            .is_some());
+
+        let m = manager.clone();
+        let held = tokio::spawn(async move { m.resolve_app_request(name, &|_| true).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!held.is_finished(), "forwarded before the wake finished");
+
+        manager.waking.lock().remove(name);
+        let routed = tokio::time::timeout(std::time::Duration::from_secs(5), held)
+            .await
+            .expect("still held after the wake")
+            .unwrap()
+            .expect("no target once awake");
+        assert_eq!(routed.app.as_deref(), Some(name));
     }
 
     /// Failover, restart and rollback of an app the manager does not know
