@@ -1,5 +1,43 @@
 # Changelog
 
+## [1.13.7](https://github.com/solisoft/soli-proxy/compare/v1.13.6...v1.13.7) (2026-12-07)
+
+### Features
+
+* **apps: soli's interpreter cache is pruned once a week.** An app pinning an exact interpreter
+  (`soli_version = "=X"`) makes soli download it into `~/.cache/soli/runtimes`, and soli never
+  removes one: a server keeps every version it was ever pinned to, at 65-80 MB each. Once a week
+  the proxy removes, from each native app's cache, every version that is neither the exact pin of
+  an app sharing that cache, nor the one a running process was started from, nor downloaded in the
+  last week. A removed version is downloaded again if an app needs it. The last prune is stamped in
+  `run/soli_cache_pruned`; `[apps] prune_soli_cache = false` turns it off.
+
+### Bug Fixes
+
+* **wake: no more 502 while an app wakes.** A wake starts the app on its current slot, so its route
+  pointed at the slot's port as soon as the process had a PID, before it listened. A request
+  arriving in that window (often a page's favicon, CSS or scripts right behind the request that
+  woke it) met a closed port and was answered 502. Requests for a waking app now wait for the wake
+  to finish.
+* **wake: an app woken during boot is no longer killed under its request.** The boot task freeing
+  the ports of apps left asleep did not check whether a request had woken the app meanwhile, and
+  killed the wake's own process. It now holds the app's deploy mark and skips an app awake.
+* **admin: an oversized body is answered 413.** A body over the 1 MiB cap reached the handler as an
+  empty string and was answered 400; an aborted upload is still a 400.
+* **admin: the `_admin` WebSocket tunnel accepts only a real `101`.** A refusal whose headers held
+  "101" (a `Content-Length: 101`) was passed on as Switching Protocols; refusals now keep their
+  status and `Retry-After`.
+* **bots: a trap change that cannot be saved is not made live.** The list is saved before it is
+  published, and a save failure is answered 500 instead of 400.
+* **acme: cached certificates for IP addresses load under their address.** IP SANs are compared as
+  addresses, not read as text.
+
+### Security
+
+* **deps: rustls 0.23.48 and further RustSec fixes** (`rustls-webpki`, `webpki-roots`, `url`,
+  `zstd`, `tokio`, `rustix`), and `chrono`, unmaintained, is replaced by `jiff`. Timestamps written
+  in `last_started` and port assignments now end in `Z` rather than `+00:00`.
+
 ## [1.13.6](https://github.com/solisoft/soli-proxy/compare/v1.13.5...v1.13.6) (2026-11-28)
 
 ### Security

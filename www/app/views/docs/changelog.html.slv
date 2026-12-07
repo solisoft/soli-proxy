@@ -46,11 +46,67 @@
                     </p>
                 </div>
 
+                <!-- 1.13.7 -->
+                <div class="mb-10 reveal-on-scroll">
+                    <div class="flex items-center gap-3 mb-5 flex-wrap">
+                        <h2 class="text-2xl font-bold text-white font-mono">v1.13.7</h2>
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
+                        <span class="text-sm text-gray-500">2026-12-07</span>
+                    </div>
+
+                    <div class="space-y-4">
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">No more 502 while an app wakes</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                A request arriving while a sleeping app was starting could be forwarded to its port before the app listened, and was answered 502 — typically the favicon, CSS or scripts right behind the request that woke it. Requests for a waking app now wait until it is up.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white">Weekly pruning of soli&rsquo;s interpreter cache</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                Interpreters downloaded for exact <code>soli_version</code> pins pile up in <code>~/.cache/soli/runtimes</code> at 65-80 MB each. Once a week the proxy removes the versions no app pins, no process runs and nothing downloaded in the last week. <code>[apps] prune_soli_cache = false</code> turns it off.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">An app woken during boot is no longer killed</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                The boot task freeing the ports of sleeping apps could kill the process a request had just woken.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">Admin API and tunnel fixes</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                An oversized body is answered 413 instead of being read as empty; the <code>_admin</code> WebSocket tunnel accepts only a real <code>101</code> status line; a bot trap change that cannot be saved is no longer made live; cached certificates for IP addresses load under their address.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-red-500/10 text-red-400 border border-red-500/20">security</span>
+                                <h3 class="text-base font-semibold text-white">Dependency updates</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                <code>rustls</code> 0.23.48 and further RustSec fixes; <code>chrono</code>, unmaintained, is replaced by <code>jiff</code>.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- 1.13.6 -->
                 <div class="mb-10 reveal-on-scroll">
                     <div class="flex items-center gap-3 mb-5 flex-wrap">
                         <h2 class="text-2xl font-bold text-white font-mono">v1.13.6</h2>
-                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
                         <span class="text-sm text-gray-500">2026-11-28</span>
                     </div>
 
