@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.13.8](https://github.com/solisoft/soli-proxy/compare/v1.13.7...v1.13.8) (2026-12-07)
+
+### Security
+
+* **deps: `serde_json` 1.0.157** (RUSTSEC-2026-0649, RUSTSEC-2026-0650). 1.0.154 could overflow the
+  stack parsing a JSON value from untrusted input, and skipped validation when deserializing a
+  `RawValue` from a map. Semver-compatible lockfile bump, no code change.
+
 ## [1.13.7](https://github.com/solisoft/soli-proxy/compare/v1.13.6...v1.13.7) (2026-12-07)
 
 ### Features
