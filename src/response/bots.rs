@@ -73,6 +73,7 @@ const AI_TRAINING: &[&str] = &[
     "pangubot",
     "panscient",
     "webzio-extended",
+    "reflectionbot",
 ];
 /// Assistants fetching a page because someone asked them a question, and
 /// the AI search engines that index for them.
@@ -115,6 +116,7 @@ const SCANNERS: &[&str] = &[
     "wpscan",
     "l9explore",
     "l9tcpid",
+    "l9scan",
     "censysinspect",
     "expanse",
     "internetmeasurement",
@@ -916,6 +918,19 @@ mod tests {
             .is_none());
         assert!(list.matches(b"Googlebot/2.1").is_none());
         assert!(AgentList::compile(&["ab".to_string()], "test").is_err());
+    }
+
+    /// User agents seen crawling a production site, each refused by the
+    /// preset it belongs to.
+    #[test]
+    fn crawlers_seen_in_production_are_in_their_presets() {
+        let list = AgentList::compile(&["ai-training".to_string(), "scanners".to_string()], "test")
+            .unwrap();
+        let reflection = b"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; \
+            Reflectionbot/1.0; +https://reflection.ai/bot) Chrome/131.0.0.0 Safari/537.36";
+        assert_eq!(list.matches(reflection).map(|l| &**l), Some("ai-training"));
+        let leakix = b"Mozilla/5.0 (l9scan/2.0.33e27393e2431313e2838313; +https://leakix.net)";
+        assert_eq!(list.matches(leakix).map(|l| &**l), Some("scanners"));
     }
 
     #[test]
