@@ -869,7 +869,7 @@ async fn a_deploy_reads_the_site_as_it_is_now() {
         return;
     }
     let sites = tempfile::tempdir().unwrap();
-    let band = crate::common::unique_port();
+    let band = crate::common::unique_band(31);
     let toml = format!(
         "[apps]\nport_range_start = {band}\nport_range_end = {}\n",
         band + 30

@@ -1048,8 +1048,11 @@ pub struct AppManager {
 const ALIASES_FILE: &str = "./run/aliases.json";
 
 /// The native processes this proxy spawned, with their start times, so a
-/// restarted proxy reclaims its own leftovers and nothing else.
-const SPAWN_REGISTRY_FILE: &str = "./run/spawned.json";
+/// restarted proxy reclaims its own leftovers and nothing else. Kept in the
+/// run directory next to `ports.lock` (`./run` for the proxy), never one
+/// found from the working directory: two app managers sharing a registry
+/// each take the other's processes for their own, and stop them.
+const SPAWN_REGISTRY_FILE: &str = "spawned.json";
 
 /// Convert a domain to its `.test` alias by replacing the TLD.
 /// e.g. "soli.solisoft.net" → "soli.solisoft.test"
@@ -2018,7 +2021,7 @@ impl AppManager {
                 cfg.apps.tenant_proxy_env_credentials(),
             )
             .with_systemd_scope(scope_defaults(&cfg.apps))
-            .with_spawn_registry(PathBuf::from(SPAWN_REGISTRY_FILE)),
+            .with_spawn_registry(port_allocator.run_dir().join(SPAWN_REGISTRY_FILE)),
         );
         let (event_tx, _) = broadcast::channel(32);
 

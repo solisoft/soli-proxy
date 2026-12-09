@@ -125,6 +125,13 @@ pub struct PortManager {
 }
 
 impl PortManager {
+    /// The directory holding `ports.lock`: the proxy's run directory.
+    pub fn run_dir(&self) -> &std::path::Path {
+        self.lock_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+    }
+
     pub fn new(lock_dir: &str) -> Result<Self> {
         let lock_dir = PathBuf::from(lock_dir);
         fs::create_dir_all(&lock_dir)?;
