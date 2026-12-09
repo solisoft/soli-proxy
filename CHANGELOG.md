@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.13.9](https://github.com/solisoft/soli-proxy/compare/v1.13.8...v1.13.9) (2026-12-09)
 
 ### Features
 
@@ -24,6 +24,9 @@
   rewritten just before the call is the one deployed, without waiting for the watcher. An unknown
   app is a 404 instead of a 500, and a deploy refused because another is running is a 409, which a
   caller can retry.
+* **bots: Reflectionbot and l9scan.** Reflectionbot, which collects pages for an AI company, joins
+  the `ai-training` preset; l9scan, the scanner behind leakix.net, joins `scanners` next to its
+  l9explore and l9tcpid.
 
 ## [1.13.8](https://github.com/solisoft/soli-proxy/compare/v1.13.7...v1.13.8) (2026-12-07)
 

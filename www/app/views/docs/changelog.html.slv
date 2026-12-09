@@ -46,11 +46,67 @@
                     </p>
                 </div>
 
+                <!-- 1.13.9 -->
+                <div class="mb-10 reveal-on-scroll">
+                    <div class="flex items-center gap-3 mb-5 flex-wrap">
+                        <h2 class="text-2xl font-bold text-white font-mono">v1.13.9</h2>
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
+                        <span class="text-sm text-gray-500">2026-12-09</span>
+                    </div>
+
+                    <div class="space-y-4">
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white">A systemd scope per app</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                <code>[apps] systemd_scope = true</code> starts every native app in a scope of its own under <code>soli-apps.slice</code>, with <code>MemoryMax=</code>, <code>CPUQuota=</code> and <code>TasksMax=</code> from <code>[apps] default_memory</code>, <code>default_cpus</code>, <code>default_tasks_max</code> or the app&rsquo;s own <code>memory</code>, <code>cpus</code>, <code>tasks_max</code>. Supervision, logs and adoption are unchanged. Off by default.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white"><code>[env]</code> in app.infos</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                Variables added to the app&rsquo;s environment, for native apps and containers alike; <code>[production.env]</code> and <code>[development.env]</code> merge into it. <code>PORT</code> and <code>WORKERS</code> cannot be set there.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white">A routing target may be another proxy</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                Requests forwarded to a pushed target carry <code>X-Soli-Proxy-Hop: 1</code>; a request arriving with it is served by a local app or answered 421, never forwarded again, so a cluster can route a domain to the proxies of the nodes that run it without loops.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">A deploy reads the site as it is now</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                <code>POST /api/v1/apps/{name}/deploy</code> re-reads the sites directory first, so a site or <code>app.infos</code> written just before the call is the one deployed. An unknown app is a 404 instead of a 500, and a deploy refused because another is running is a 409.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white">Two more bots refused</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                Reflectionbot, which collects pages for an AI company, joins the <code>ai-training</code> preset; l9scan, leakix.net&rsquo;s scanner, joins <code>scanners</code>.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- 1.13.8 -->
                 <div class="mb-10 reveal-on-scroll">
                     <div class="flex items-center gap-3 mb-5 flex-wrap">
                         <h2 class="text-2xl font-bold text-white font-mono">v1.13.8</h2>
-                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
                         <span class="text-sm text-gray-500">2026-12-07</span>
                     </div>
 
