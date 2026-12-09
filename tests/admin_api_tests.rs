@@ -892,10 +892,20 @@ async fn a_deploy_reads_the_site_as_it_is_now() {
     )
     .unwrap();
 
-    let (status, body) = admin
-        .call("POST", "/api/v1/apps/fresh.test/deploy", None)
-        .await;
-    assert_eq!(status, 200, "{body}");
+    // The watcher sees the new site too, and may start it first: the deploy
+    // is then refused with a 409, to retry once that start is done.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, body) = admin
+            .call("POST", "/api/v1/apps/fresh.test/deploy", None)
+            .await;
+        if status == 409 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        }
+        assert_eq!(status, 200, "{body}");
+        break;
+    }
     let served = reqwest::Client::new()
         .get(format!("http://127.0.0.1:{}/", admin.proxy_port))
         .header("Host", "fresh.test")

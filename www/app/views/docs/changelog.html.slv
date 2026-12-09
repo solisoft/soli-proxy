@@ -100,6 +100,15 @@
                                 Reflectionbot, which collects pages for an AI company, joins the <code>ai-training</code> preset; l9scan, leakix.net&rsquo;s scanner, joins <code>scanners</code>.
                             </p>
                         </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">A site&rsquo;s auto-start no longer kills a deploy of it</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                A new site seen by the watcher while a deploy of it was starting had its ports reclaimed by the auto-start, which killed the slot the deploy had just spawned. The auto-start now takes the app&rsquo;s deploy lock first.
+                            </p>
+                        </div>
                     </div>
                 </div>
 

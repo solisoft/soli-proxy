@@ -2803,6 +2803,22 @@ impl AppManager {
                 for app_name in apps_to_start {
                     let mgr = manager.clone();
                     handles.push(tokio::spawn(async move {
+                        // The app's deploy mark, from before the ports are
+                        // reclaimed until this start is done: a deploy asked
+                        // for meanwhile (the admin API re-reads the sites, so
+                        // it can see a new site as soon as the watcher does)
+                        // has started a slot of its own, and reclaiming would
+                        // kill it. Whoever marks first starts the app.
+                        if !mgr.deployment_manager.mark_deploying(&app_name) {
+                            tracing::info!(
+                                "Not auto-starting {}: a deploy is already starting it",
+                                app_name
+                            );
+                            return;
+                        }
+                        let dm = mgr.deployment_manager.clone();
+                        let marked = app_name.clone();
+                        let _mark = scopeguard::guard((), move |_| dm.unmark_deploying(&marked));
                         // Reclaim both slots' ports from a previous daemon's
                         // processes. Only processes this proxy recorded
                         // spawning are killed: a port can be held by anything
@@ -2820,7 +2836,7 @@ impl AppManager {
                             }
                         }
                         tracing::info!("Auto-starting app: {}", app_name);
-                        if let Err(e) = mgr.deploy(&app_name, "blue").await {
+                        if let Err(e) = mgr.deploy_marked(&app_name, "blue").await {
                             tracing::error!("Failed to auto-start {}: {:#}", app_name, e);
                         }
                     }));
@@ -3564,7 +3580,12 @@ impl AppManager {
         let _guard = scopeguard::guard((), move |_| {
             dm.unmark_deploying(&deploy_name);
         });
+        self.deploy_marked(app_name, slot).await
+    }
 
+    /// [`Self::deploy`], for a caller already holding the app's deploy mark
+    /// (`DeploymentManager::mark_deploying`), which it releases afterwards.
+    async fn deploy_marked(&self, app_name: &str, slot: &str) -> Result<(), anyhow::Error> {
         // Every explicit deploy path (CLI, admin API, trigger file, auto-start,
         // restart, rollback) funnels through here, so this is the single place
         // that lifts a quarantine. `failover` is gated before it reaches this.

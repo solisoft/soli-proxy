@@ -28,6 +28,14 @@
   the `ai-training` preset; l9scan, the scanner behind leakix.net, joins `scanners` next to its
   l9explore and l9tcpid.
 
+### Bug Fixes
+
+* **apps: a site's auto-start no longer kills a deploy of it.** When the watcher found a new site
+  while a deploy of it was starting (the admin API re-reads the sites, so both can see it at
+  once), the auto-start reclaimed the app's ports and killed the slot the deploy had just
+  spawned. The auto-start now takes the app's deploy lock first, and leaves the app to a deploy
+  already under way.
+
 ## [1.13.8](https://github.com/solisoft/soli-proxy/compare/v1.13.7...v1.13.8) (2026-12-07)
 
 ### Security
