@@ -125,6 +125,21 @@ pub struct AppsTomlConfig {
     /// that no app needs any more (default true). Accessor:
     /// `prune_soli_cache`.
     pub prune_soli_cache: Option<bool>,
+    /// Start every native app in a systemd scope of its own (default false).
+    ///
+    /// Through `systemd-run --scope`, which registers the scope and then
+    /// `exec`s the app: the PID the proxy spawns is the app's, so supervision,
+    /// logs and adoption are unchanged, and the app gets its own cgroup with
+    /// the memory, CPU and task ceilings below. The process also leaves the
+    /// proxy's cgroup, so `systemctl stop soli-proxy` cannot take it down
+    /// whatever the unit's `KillMode=`. Containers are not affected: Docker
+    /// already gives them a cgroup. Accessor: `systemd_scope`.
+    pub systemd_scope: Option<bool>,
+    /// Defaults for apps that do not set `memory`, `cpus` or `tasks_max` in
+    /// their `app.infos`. Only applied under `systemd_scope`.
+    pub default_memory: Option<String>,
+    pub default_cpus: Option<f64>,
+    pub default_tasks_max: Option<u32>,
 }
 
 /// Default name of the per-site deploy trigger file.
@@ -148,6 +163,11 @@ impl AppsTomlConfig {
     pub fn restart_trigger_poll_secs(&self) -> u64 {
         self.restart_trigger_poll_secs
             .unwrap_or(DEFAULT_RESTART_TRIGGER_POLL_SECS)
+    }
+
+    /// Whether native apps start in a systemd scope. Off unless set.
+    pub fn systemd_scope(&self) -> bool {
+        self.systemd_scope.unwrap_or(false)
     }
 
     /// Whether soli's interpreter cache is pruned weekly. On unless set to
@@ -1345,6 +1365,13 @@ burst_size = 2000
 #                                 # stopped and restarted on demand (default 300,
 #                                 # 3600 under --dev; 0 = never); per-app
 #                                 # `idle_timeout` in app.infos overrides this
+# Start each native app in a systemd scope of its own (systemd-run --scope),
+# with a cgroup and the ceilings below; app.infos `memory`, `cpus` and
+# `tasks_max` override them per app. Containers keep Docker's own limits.
+# systemd_scope = true
+# default_memory = "1G"
+# default_cpus = 2.0
+# default_tasks_max = 512
 # Untrusted apps: require a docker_image and impose container hardening the
 # app cannot weaken (read-only rootfs, cap-drop ALL, no-new-privileges,
 # pids/memory/cpu limits, non-root uid). Apps without an image fail to deploy

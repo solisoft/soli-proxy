@@ -1050,6 +1050,8 @@ struct NativeLaunch {
     user: Option<String>,
     /// uid and gid to switch to, when a user is configured.
     ids: Option<(u32, u32)>,
+    /// The scope the app starts in, under `[apps] systemd_scope`.
+    scope: Option<ScopeLimits>,
 }
 
 impl NativeLaunch {
@@ -1062,6 +1064,13 @@ impl NativeLaunch {
         ];
         parts.extend(self.args.iter().cloned());
         parts.extend(self.env.iter().map(|(k, v)| format!("{k}={v}")));
+        // Only when there is one, so a launch without a scope keeps the
+        // fingerprint it always had and is adopted across this upgrade. With
+        // one, a changed ceiling is a changed launch: the app is restarted
+        // into it rather than left running under the old one.
+        if let Some(scope) = &self.scope {
+            parts.push(scope.describe());
+        }
         launch_fingerprint(parts)
     }
 
@@ -1075,6 +1084,7 @@ impl NativeLaunch {
             env: self.env.clone(),
             user: self.user.clone(),
             ids: self.ids,
+            scope: self.scope.clone(),
         };
         for (index, name) in [(2, "LANG"), (3, "TZ")] {
             if !legacy.env.iter().any(|(k, _)| k == name) {
@@ -1085,6 +1095,137 @@ impl NativeLaunch {
         }
         legacy.fingerprint(cwd)
     }
+}
+
+/// The ceilings of an app's scope. Each is optional: what is unset is not
+/// limited, as for any systemd unit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopeLimits {
+    pub memory_bytes: Option<u64>,
+    pub cpus: Option<f64>,
+    pub tasks_max: Option<u32>,
+}
+
+impl ScopeLimits {
+    /// The fleet defaults from `[apps]`. A default that does not parse is
+    /// logged and left out — the proxy starts, and `soli-proxy check` names
+    /// it — rather than refusing to serve every app over one setting.
+    pub fn defaults(memory: Option<&str>, cpus: Option<f64>, tasks_max: Option<u32>) -> Self {
+        let memory_bytes = memory.and_then(|m| match super::parse_memory(m) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::error!("[apps] default_memory = {e}: no default memory ceiling");
+                None
+            }
+        });
+        let cpus = cpus.filter(|c| {
+            let ok = c.is_finite() && *c > 0.0 && *c <= 1024.0;
+            if !ok {
+                tracing::error!("[apps] default_cpus = {c}: no default CPU ceiling");
+            }
+            ok
+        });
+        Self {
+            memory_bytes,
+            cpus,
+            tasks_max: tasks_max.filter(|t| *t > 0),
+        }
+    }
+
+    /// These defaults with what the app's own `app.infos` sets on top.
+    /// `app.infos` values were validated at load.
+    fn for_app(&self, app: &AppInfo) -> Self {
+        Self {
+            memory_bytes: app
+                .config
+                .memory
+                .as_deref()
+                .and_then(|m| super::parse_memory(m).ok())
+                .or(self.memory_bytes),
+            cpus: app.config.cpus.or(self.cpus),
+            tasks_max: app.config.tasks_max.or(self.tasks_max),
+        }
+    }
+
+    /// The `-p` properties for `systemd-run`.
+    fn properties(&self) -> Vec<String> {
+        let mut props = Vec::new();
+        if let Some(bytes) = self.memory_bytes {
+            props.push(format!("MemoryMax={bytes}"));
+        }
+        if let Some(cpus) = self.cpus {
+            // Whole percent: systemd rounds to it anyway, and a float in the
+            // fingerprint would make 1.5 and 1.50000001 two launches.
+            props.push(format!("CPUQuota={}%", (cpus * 100.0).round() as u64));
+        }
+        if let Some(tasks) = self.tasks_max {
+            props.push(format!("TasksMax={tasks}"));
+        }
+        props
+    }
+
+    fn describe(&self) -> String {
+        format!("scope {}", self.properties().join(" "))
+    }
+}
+
+/// The slice every app scope is placed in, so the fleet's apps can be seen
+/// and limited together (`systemctl status soli-apps.slice`).
+const APPS_SLICE: &str = "soli-apps.slice";
+
+/// `systemd-run` arguments that start `program` in a scope of its own.
+///
+/// `--scope` is the point: `systemd-run` asks the manager for a scope holding
+/// its own PID and then `exec`s the program, so the process the proxy spawned
+/// *is* the app — the same PID, session and process group, the same log file
+/// descriptors — and every PID-based part of supervision keeps working. A
+/// transient *service* would make the manager the app's parent instead.
+///
+/// The user is switched by `systemd-run` (`--uid`/`--gid`), after the scope
+/// is registered: switched before, it could not ask the system manager for a
+/// scope at all. `user_manager` targets the caller's own manager instead of
+/// the system's, for a proxy that does not run as root (development).
+fn scope_argv(
+    unit: &str,
+    limits: &ScopeLimits,
+    ids: Option<(u32, u32)>,
+    user_manager: bool,
+    program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = vec!["--scope".to_string(), "--quiet".to_string()];
+    if user_manager {
+        argv.push("--user".to_string());
+    }
+    // Unloaded once it is empty, failed or not: a scope that is left behind
+    // after every crash would fill `systemctl list-units`.
+    argv.push("--collect".to_string());
+    argv.push(format!("--unit={unit}"));
+    argv.push(format!("--slice={APPS_SLICE}"));
+    for prop in limits.properties() {
+        argv.push("-p".to_string());
+        argv.push(prop);
+    }
+    if let Some((uid, gid)) = ids {
+        argv.push(format!("--uid={uid}"));
+        argv.push(format!("--gid={gid}"));
+    }
+    argv.push("--".to_string());
+    argv.push(program.to_string());
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+/// A scope name for one start of one slot: `soli-app-<slot>-<app>-<ms>`.
+/// Unique per start, so a slot restarted before its old scope was collected
+/// cannot collide with it. The app name is a validated hostname, which is
+/// all characters a unit name allows.
+fn scope_unit(app: &str, slot: &str) -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("soli-app-{slot}-{app}-{millis}")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1124,6 +1265,9 @@ pub struct DeploymentManager {
     /// in multi_tenant mode.
     tenant_proxy_env: bool,
     tenant_proxy_env_credentials: bool,
+    /// `[apps] systemd_scope`: the default ceilings native apps start under,
+    /// or `None` to start them as plain children, as before.
+    scope: Option<ScopeLimits>,
 }
 
 impl DeploymentManager {
@@ -1152,7 +1296,15 @@ impl DeploymentManager {
             mandatory_docker_args: Vec::new(),
             tenant_proxy_env: false,
             tenant_proxy_env_credentials: false,
+            scope: None,
         }
+    }
+
+    /// Start native apps in systemd scopes, with these default ceilings. See
+    /// `AppsTomlConfig::systemd_scope`.
+    pub fn with_systemd_scope(mut self, defaults: Option<ScopeLimits>) -> Self {
+        self.scope = defaults;
+        self
     }
 
     /// Persist the spawn registry at `path` (loading what a previous run left
@@ -1528,6 +1680,20 @@ impl DeploymentManager {
         docker_args.push("-e".to_string());
         docker_args.push(format!("WORKERS={}", app.config.workers));
 
+        // `[env]`, as for a native app. Before the passthrough variables, so
+        // that a container sees the same values as a native process would:
+        // there the app's own `[env]` wins, and `docker run` takes the last.
+        // `PORT`/`WORKERS` cannot be among them (refused at load).
+        let passthrough: Vec<(String, String)> = passthrough
+            .iter()
+            .filter(|(k, _)| !app.config.env.contains_key(k))
+            .cloned()
+            .collect();
+        for (key, value) in &app.config.env {
+            docker_args.push("-e".to_string());
+            docker_args.push(format!("{key}={value}"));
+        }
+
         if let Some(ref health_check) = app.config.health_check {
             docker_args.push("-e".to_string());
             docker_args.push(format!("HEALTH_CHECK={}", health_check));
@@ -1537,7 +1703,7 @@ impl DeploymentManager {
         // `env_clear()`, so a container behind a corporate proxy can make
         // outbound requests too. Setting them on the `docker` CLI process
         // would not do it — that is not the container's environment.
-        for (key, value) in passthrough {
+        for (key, value) in &passthrough {
             docker_args.push("-e".to_string());
             docker_args.push(format!("{key}={value}"));
         }
@@ -1693,6 +1859,15 @@ impl DeploymentManager {
         // a shared toolchain cache, an outbound proxy, a custom CA bundle.
         // Everything else stays cleared.
         env.extend(passthrough_env(PASSTHROUGH_ENV));
+        // The app's own `[env]` last, so it can replace what the proxy passed
+        // through (`PORT` and `WORKERS` excepted, refused at load). Replaced
+        // in place, so the child never sees a name twice.
+        for (name, value) in &app.config.env {
+            match env.iter_mut().find(|(k, _)| k == name) {
+                Some(slot) => slot.1 = value.clone(),
+                None => env.push((name.clone(), value.clone())),
+            }
+        }
 
         let ids = match (user, group) {
             (Some(user), Some(group)) => Some((resolve_user(user)?, resolve_group(group)?)),
@@ -1706,6 +1881,7 @@ impl DeploymentManager {
             env,
             user: user.cloned(),
             ids,
+            scope: self.scope.as_ref().map(|defaults| defaults.for_app(app)),
         })
     }
 
@@ -1738,6 +1914,28 @@ impl DeploymentManager {
             ..
         } = launch;
 
+        #[cfg(unix)]
+        let proxy_is_root = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let proxy_is_root = false;
+
+        // Under `systemd_scope` the program run is `systemd-run`, which
+        // becomes the app (see `scope_argv`); it also switches the user.
+        let (spawned_program, spawned_args) = match &launch.scope {
+            Some(limits) => (
+                "systemd-run".to_string(),
+                scope_argv(
+                    &scope_unit(&app.config.name, slot),
+                    limits,
+                    launch.ids,
+                    !proxy_is_root,
+                    program,
+                    args,
+                ),
+            ),
+            None => (program.clone(), args.clone()),
+        };
+
         let output_file = PathBuf::from(format!("run/logs/{}/{}.log", app.config.name, slot));
         std::fs::create_dir_all(output_file.parent().unwrap())?;
 
@@ -1748,17 +1946,25 @@ impl DeploymentManager {
         // (see `[apps] stop_on_shutdown`), and a write to a pipe whose reader
         // has exited is a SIGPIPE. stdin is /dev/null for the same reason —
         // an inherited terminal is gone with the proxy too.
-        let mut cmd = tokio::process::Command::new(program);
+        let mut cmd = tokio::process::Command::new(&spawned_program);
         cmd.env_clear()
             .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .args(args)
+            .args(&spawned_args)
             .current_dir(&app.path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(output.try_clone()?))
             .stderr(std::process::Stdio::from(output));
 
-        #[cfg(unix)]
-        let proxy_is_root = unsafe { libc::geteuid() } == 0;
+        // A user's own manager is found through these, which the cleared
+        // environment dropped. Only for `systemd-run --user`, a development
+        // setup; a root proxy talks to the system manager on its fixed socket.
+        if launch.scope.is_some() && !proxy_is_root {
+            for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+        }
 
         #[cfg(unix)]
         if proxy_is_root && user.is_none() {
@@ -1770,7 +1976,10 @@ impl DeploymentManager {
         }
 
         if let (Some(user), Some((uid, gid))) = (user, launch.ids) {
-            cmd.uid(uid).gid(gid);
+            // In a scope, `systemd-run` switches after registering it.
+            if launch.scope.is_none() {
+                cmd.uid(uid).gid(gid);
+            }
             tracing::info!(
                 "Running {} as user {} (uid: {}, gid: {})",
                 app.config.name,
@@ -1800,6 +2009,14 @@ impl DeploymentManager {
             .spawn()
         }
         .with_context(|| {
+            if launch.scope.is_some() {
+                return format!(
+                    "Failed to spawn `systemd-run` to start {} in a scope. \
+                     `[apps] systemd_scope` needs systemd-run on the proxy's PATH; \
+                     turn the setting off to start apps as plain processes.",
+                    app.config.name
+                );
+            }
             format!(
                 "Failed to spawn `{}` for {} (in {}) {}. \
                  A `Permission denied` error usually means that user cannot execute the \
@@ -1821,7 +2038,11 @@ impl DeploymentManager {
             program,
             args
         );
-        tracing::info!("Full start command: {} {}", program, args.join(" "));
+        tracing::info!(
+            "Full start command: {} {}",
+            spawned_program,
+            spawned_args.join(" ")
+        );
 
         if pid > 0 {
             self.spawns.record(
@@ -2891,11 +3112,11 @@ mod tests {
 
     use super::{
         carries_userinfo, filter_tenant_env, is_pre_registry_instance, network_create_args,
-        parse_start_command, proc_identity, resolve_home, tenant_bridge_name,
-        validate_docker_image, validate_docker_network, validate_docker_options,
-        validate_path_component, DeploymentManager, SlotOwnership, SpawnRecord, SpawnRegistry,
-        DOCKER_PASSTHROUGH_ENV, LABEL_APP, LABEL_CONTAINER, LABEL_LAUNCH, LABEL_PORT,
-        PASSTHROUGH_ENV,
+        parse_start_command, proc_identity, resolve_home, scope_argv, scope_unit,
+        tenant_bridge_name, validate_docker_image, validate_docker_network,
+        validate_docker_options, validate_path_component, DeploymentManager, ScopeLimits,
+        SlotOwnership, SpawnRecord, SpawnRegistry, DOCKER_PASSTHROUGH_ENV, LABEL_APP,
+        LABEL_CONTAINER, LABEL_LAUNCH, LABEL_PORT, PASSTHROUGH_ENV,
     };
     use crate::app::{AppConfig, AppInfo, AppInstance, InstanceStatus};
     use std::path::Path;
@@ -3036,6 +3257,287 @@ mod tests {
 
     /// The proxy-family variables reach the container as `-e` flags, before
     /// the `--` terminator; host-path entries of the native allowlist do not.
+    fn scoped_app(path: &Path, config: AppConfig) -> AppInfo {
+        AppInfo {
+            config: AppConfig {
+                name: "app.example.com".to_string(),
+                domain: "app.example.com".to_string(),
+                start_script: Some("soli serve . --port $PORT".to_string()),
+                ..config
+            },
+            path: path.to_path_buf(),
+            blue: instance("blue"),
+            green: instance("green"),
+            current_slot: "blue".to_string(),
+            quarantined: false,
+            maintenance: false,
+            error_pages: None,
+        }
+    }
+
+    #[test]
+    fn a_scope_wraps_the_command_with_its_ceilings_and_switches_user_itself() {
+        let limits = ScopeLimits {
+            memory_bytes: Some(512 << 20),
+            cpus: Some(1.5),
+            tasks_max: Some(256),
+        };
+        let argv = scope_argv(
+            "soli-app-blue-shop.example.com-1",
+            &limits,
+            Some((1001, 1002)),
+            false,
+            "soli",
+            &["serve".to_string(), ".".to_string()],
+        );
+        assert_eq!(
+            argv,
+            [
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit=soli-app-blue-shop.example.com-1",
+                "--slice=soli-apps.slice",
+                "-p",
+                "MemoryMax=536870912",
+                "-p",
+                "CPUQuota=150%",
+                "-p",
+                "TasksMax=256",
+                "--uid=1001",
+                "--gid=1002",
+                "--",
+                "soli",
+                "serve",
+                "."
+            ]
+        );
+        // A proxy that is not root asks its own manager, and has no user to
+        // switch to; nothing is limited that was not set.
+        let argv = scope_argv("u", &ScopeLimits::default(), None, true, "x", &[]);
+        assert_eq!(
+            argv,
+            [
+                "--scope",
+                "--quiet",
+                "--user",
+                "--collect",
+                "--unit=u",
+                "--slice=soli-apps.slice",
+                "--",
+                "x"
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_units_are_unique_per_start_and_valid_unit_names() {
+        let a = scope_unit("shop.example.com", "green");
+        std::thread::sleep(Duration::from_millis(2));
+        let b = scope_unit("shop.example.com", "green");
+        assert_ne!(a, b);
+        assert!(a.starts_with("soli-app-green-shop.example.com-"), "{a}");
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:".contains(c)));
+    }
+
+    #[test]
+    fn app_infos_ceilings_override_the_fleet_defaults() {
+        let defaults = ScopeLimits::defaults(Some("1G"), Some(2.0), Some(512));
+        assert_eq!(defaults.memory_bytes, Some(1 << 30));
+        let site = TempDir::new().unwrap();
+        let app = scoped_app(
+            site.path(),
+            AppConfig {
+                memory: Some("256m".to_string()),
+                tasks_max: Some(64),
+                ..AppConfig::default()
+            },
+        );
+        assert_eq!(
+            defaults.for_app(&app),
+            ScopeLimits {
+                memory_bytes: Some(256 << 20),
+                cpus: Some(2.0),
+                tasks_max: Some(64),
+            }
+        );
+        // A default that does not parse is dropped, not fatal.
+        let broken = ScopeLimits::defaults(Some("lots"), Some(-1.0), Some(0));
+        assert_eq!(broken, ScopeLimits::default());
+    }
+
+    #[test]
+    fn a_scope_changes_the_launch_but_no_scope_keeps_the_old_fingerprint() {
+        let site = TempDir::new().unwrap();
+        let app = scoped_app(site.path(), AppConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let plain = DeploymentManager::new(false, None, None, tx.clone());
+        let scoped = DeploymentManager::new(false, None, None, tx.clone())
+            .with_systemd_scope(Some(ScopeLimits::default()));
+        let limited =
+            DeploymentManager::new(false, None, None, tx).with_systemd_scope(Some(ScopeLimits {
+                memory_bytes: Some(1 << 30),
+                ..ScopeLimits::default()
+            }));
+        let fp = |m: &DeploymentManager| {
+            m.native_launch(&app, 20000)
+                .unwrap()
+                .fingerprint(site.path())
+        };
+        // The launch an instance started before scopes existed was recorded
+        // under: unchanged, so it is adopted across the upgrade.
+        let mut legacy = plain.native_launch(&app, 20000).unwrap();
+        assert!(legacy.scope.is_none());
+        legacy.scope = None;
+        assert_eq!(fp(&plain), legacy.fingerprint(site.path()));
+        // Turning scopes on, or changing a ceiling, is a different launch.
+        assert_ne!(fp(&plain), fp(&scoped));
+        assert_ne!(fp(&scoped), fp(&limited));
+    }
+
+    #[test]
+    fn the_app_s_env_reaches_the_native_launch_once_and_last() {
+        let site = TempDir::new().unwrap();
+        let app = scoped_app(
+            site.path(),
+            AppConfig {
+                env: [
+                    (
+                        "CREDENTIALS_DIRECTORY".to_string(),
+                        "/run/creds/shop".to_string(),
+                    ),
+                    ("HOME".to_string(), "/var/lib/shop".to_string()),
+                ]
+                .into(),
+                ..AppConfig::default()
+            },
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let launch = DeploymentManager::new(false, None, None, tx)
+            .native_launch(&app, 20000)
+            .unwrap();
+        let get = |name: &str| -> Vec<&str> {
+            launch
+                .env
+                .iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(get("CREDENTIALS_DIRECTORY"), ["/run/creds/shop"]);
+        assert_eq!(get("HOME"), ["/var/lib/shop"], "replaced, not duplicated");
+        assert_eq!(get("PORT"), ["20000"]);
+    }
+
+    #[test]
+    fn the_app_s_env_reaches_a_container_and_wins_over_passthrough() {
+        let site = TempDir::new().unwrap();
+        let manager = tenant_manager();
+        let mut app = tenant_app(site.path(), "nginx:1.27", None);
+        app.config.env = [
+            ("MODE".to_string(), "prod".to_string()),
+            ("HTTPS_PROXY".to_string(), "http://mine:3128".to_string()),
+        ]
+        .into();
+        let env = vec![("HTTPS_PROXY".to_string(), "http://egress:3128".to_string())];
+        let argv = manager
+            .docker_run_args(
+                &app,
+                "app-blue",
+                "soli-apps",
+                8080,
+                "nginx:1.27",
+                "./serve",
+                &env,
+            )
+            .unwrap();
+        let end = argv.iter().position(|a| a == "--").unwrap();
+        let flags = &argv[..end];
+        assert!(flags.contains(&"MODE=prod".to_string()));
+        assert!(flags.contains(&"HTTPS_PROXY=http://mine:3128".to_string()));
+        assert!(!flags.contains(&"HTTPS_PROXY=http://egress:3128".to_string()));
+    }
+
+    /// The real thing, on the user's own manager: a slot started in a scope
+    /// is the app's own process, in its own cgroup, under its ceiling.
+    #[tokio::test]
+    async fn a_native_slot_starts_in_its_own_scope_with_its_ceilings() {
+        let manager_up = std::process::Command::new("systemctl")
+            .args(["--user", "is-system-running"])
+            .output()
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false);
+        if !manager_up || unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP: no user systemd manager to start a scope in");
+            return;
+        }
+        let site = TempDir::new().unwrap();
+        let name = format!("scope{}.example.com", std::process::id());
+        let mut app = scoped_app(
+            site.path(),
+            AppConfig {
+                memory: Some("64M".to_string()),
+                tasks_max: Some(32),
+                ..AppConfig::default()
+            },
+        );
+        app.config.name = name.clone();
+        app.config.start_script = Some("python3 -m http.server $PORT --bind 127.0.0.1".to_string());
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = DeploymentManager::new(false, None, None, tx)
+            .with_systemd_scope(Some(ScopeLimits::default()));
+
+        let pid = manager
+            .start_native_instance(&app, "blue", port)
+            .await
+            .unwrap();
+        let mut listening = false;
+        for _ in 0..100 {
+            if manager.check_port_in_use(port).await {
+                listening = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let log = std::fs::read_to_string(format!("run/logs/{name}/blue.log")).unwrap_or_default();
+        assert!(listening, "the app never listened:\n{log}");
+
+        // The PID the proxy holds is the app itself, not a wrapper.
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+        assert!(comm.starts_with("python"), "pid {pid} is {comm}");
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let path = cgroup.trim().rsplit("::").next().unwrap().to_string();
+        assert!(path.contains("soli-apps.slice/soli-app-blue-"), "{path}");
+        let max = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")).unwrap();
+        assert_eq!(max.trim(), (64u64 << 20).to_string());
+        let pids = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/pids.max")).unwrap();
+        assert_eq!(pids.trim(), "32");
+
+        super::kill_group(pid, Duration::from_secs(2)).await;
+        let _ = std::fs::remove_dir_all(format!("run/logs/{name}"));
+        // Collected once empty: nothing is left loaded behind the app.
+        let unit = path.rsplit('/').next().unwrap().to_string();
+        let mut gone = false;
+        for _ in 0..40 {
+            let shown = std::process::Command::new("systemctl")
+                .args(["--user", "list-units", "--all", "--no-legend", &unit])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&shown.stdout).trim().is_empty() {
+                gone = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "{unit} is still loaded");
+    }
+
     #[test]
     fn docker_run_args_forwards_passthrough_env_into_the_container() {
         let site = TempDir::new().unwrap();
@@ -3670,6 +4172,7 @@ mod tests {
                 .collect(),
             user: None,
             ids: None,
+            scope: None,
         };
         let cwd = Path::new("/srv/sites/shop.example.com");
         let now = launch(&[

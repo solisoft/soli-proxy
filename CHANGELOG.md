@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* **apps: a systemd scope per app.** `[apps] systemd_scope = true` starts every native app through
+  `systemd-run --scope`, in a scope of its own under `soli-apps.slice`, with `MemoryMax=`,
+  `CPUQuota=` and `TasksMax=` from `[apps] default_memory`, `default_cpus`, `default_tasks_max`, or
+  the app's own `memory`, `cpus`, `tasks_max` in `app.infos`. The scope `exec`s the app, so the PID
+  the proxy spawns is the app's and supervision, logs and adoption are unchanged. Off by default;
+  turning it on restarts running apps into scopes at the next proxy start. `soli-proxy check`
+  reports a bad default, defaults without the setting, and a missing `systemd-run`.
+* **app.infos: `[env]`.** Variables added to the app's environment, after the proxy's own, for
+  native apps and containers alike. `[production.env]` and `[development.env]` merge into it.
+  `PORT` and `WORKERS` cannot be set there.
+* **routing table: a target may be another proxy.** Requests forwarded to a pushed target carry
+  `X-Soli-Proxy-Hop: 1`, and a request arriving with it is served by a local app or answered 421,
+  never forwarded through the pushed table again: a cluster can route a domain to the proxies of
+  the nodes that run it, and a table pointing back at a proxy cannot loop. The header is removed
+  at the door.
+* **admin: a deploy reads the site as it is now.** `POST /api/v1/apps/{name}/deploy` re-reads the
+  sites directory first (nothing is started by that pass), so a site added or an `app.infos`
+  rewritten just before the call is the one deployed, without waiting for the watcher. An unknown
+  app is a 404 instead of a 500, and a deploy refused because another is running is a 409, which a
+  caller can retry.
+
 ## [1.13.8](https://github.com/solisoft/soli-proxy/compare/v1.13.7...v1.13.8) (2026-12-07)
 
 ### Security

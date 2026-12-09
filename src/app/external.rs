@@ -29,6 +29,25 @@ use super::AppAuth;
 use crate::config::Target;
 use std::collections::HashMap;
 
+/// Set on every request this proxy forwards to a pushed target.
+///
+/// A pushed target may be another node's proxy rather than a raw workload
+/// port: that proxy then serves the domain from the app it runs, and can wake
+/// it from scale to zero, which a raw port cannot. The marker is what keeps
+/// that from looping. A request that arrives carrying it has already crossed
+/// one proxy, so it is served by a local app or answered 421 — never
+/// forwarded through the pushed table again, even to a table that names this
+/// proxy itself or one that points back.
+///
+/// It needs no secret. Whoever sends it can only stop their own request from
+/// being forwarded. It is removed at the door, so no backend ever sees a
+/// client's copy, and the one this proxy sets only reaches pushed targets.
+pub const HOP_HEADER: &str = "x-soli-proxy-hop";
+
+/// Request extension: this request arrived with [`HOP_HEADER`].
+#[derive(Debug, Clone, Copy)]
+pub struct Hopped;
+
 /// A pushed routing table.
 #[derive(Debug, Clone, Default)]
 pub struct ExternalRoutes {

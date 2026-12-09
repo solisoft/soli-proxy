@@ -97,6 +97,13 @@ pub async fn get_app(state: &Arc<AdminState>, name: &str) -> Response<BoxBody> {
 pub async fn post_app_deploy(state: &Arc<AdminState>, name: &str) -> Response<BoxBody> {
     match &state.app_manager {
         Some(manager) => {
+            // The sites directory as it is now, not as the watcher last saw it:
+            // whoever rewrote a site's `app.infos` (or added the site) and then
+            // asked for a deploy means that version, and the watcher may not
+            // have caught up. Nothing is started by this pass.
+            if let Err(e) = manager.discover_apps_readonly().await {
+                tracing::warn!("Re-reading the sites before deploying {}: {:#}", name, e);
+            }
             let target_slot = manager
                 .get_app(name)
                 .await
@@ -108,12 +115,20 @@ pub async fn post_app_deploy(state: &Arc<AdminState>, name: &str) -> Response<Bo
                     }
                 });
 
+            if manager.get_app(name).await.is_none() {
+                return error_response(404, &format!("App not found: {}", name));
+            }
             match manager.deploy(name, &target_slot).await {
                 Ok(()) => ok_response(serde_json::json!({
                     "message": "Deployment started",
                     "app": name,
                     "slot": target_slot
                 })),
+                // Another deploy holds the app: the caller may retry once it
+                // is done, which a 500 would not tell it.
+                Err(e) if e.to_string().starts_with("Deployment already in progress") => {
+                    error_response(409, &format!("Deployment failed: {:#}", e))
+                }
                 Err(e) => error_response(500, &format!("Deployment failed: {:#}", e)),
             }
         }

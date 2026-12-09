@@ -510,7 +510,10 @@ async fn app_lifecycle_endpoints_report_state_and_errors() {
         let (status, body) = admin
             .call("POST", &format!("/api/v1/apps/ghost.test/{action}"), None)
             .await;
-        assert_eq!(status, 500, "{action}: {body}");
+        // A deploy re-reads the sites first, so it knows the app is not
+        // there rather than failing to start it.
+        let expected = if action == "deploy" { 404 } else { 500 };
+        assert_eq!(status, expected, "{action}: {body}");
         assert!(
             err(&body).contains("App not found: ghost.test"),
             "{action}: {body}"
@@ -850,6 +853,152 @@ async fn a_pushed_routing_table_is_read_back_and_routes_traffic() {
     assert_eq!(read["routes"], json!({}));
     let resp = through_proxy().await;
     assert_ne!(resp.text().await.unwrap(), "pushed-backend");
+}
+
+/// `POST /apps/{name}/deploy` deploys the site as it is on disk now: a site
+/// that appeared after the last scan is found, and a rewritten `app.infos` is
+/// the one started, without waiting for the watcher. Skipped without python3.
+#[tokio::test]
+async fn a_deploy_reads_the_site_as_it_is_now() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let sites = tempfile::tempdir().unwrap();
+    let band = crate::common::unique_port();
+    let toml = format!(
+        "[apps]\nport_range_start = {band}\nport_range_end = {}\n",
+        band + 30
+    );
+    let admin = start(Opts {
+        sites: Some(sites.path()),
+        proxy: true,
+        toml: &toml,
+        ..Default::default()
+    })
+    .await;
+    let site = sites.path().join("fresh.test");
+    std::fs::create_dir_all(&site).unwrap();
+    let infos = |script: &str| {
+        format!("name = \"fresh.test\"\ndomain = \"fresh.test\"\nstart_script = \"{script}\"\nhealth_check = \"/\"\n")
+    };
+    std::fs::write(
+        site.join("app.infos"),
+        infos("python3 -m http.server $PORT --bind 127.0.0.1"),
+    )
+    .unwrap();
+
+    let (status, body) = admin
+        .call("POST", "/api/v1/apps/fresh.test/deploy", None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let served = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/", admin.proxy_port))
+        .header("Host", "fresh.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+
+    // Rewritten, then deployed at once: the new start script is the one run.
+    std::fs::write(site.join("app.infos"), infos("/nonexistent/soli-app $PORT")).unwrap();
+    let (status, body) = admin
+        .call("POST", "/api/v1/apps/fresh.test/deploy", None)
+        .await;
+    assert_eq!(status, 500, "{body}");
+
+    let (status, body) = admin
+        .call("POST", "/api/v1/apps/unknown.test/deploy", None)
+        .await;
+    assert_eq!(status, 404, "{body}");
+
+    let (status, body) = admin
+        .call("POST", "/api/v1/apps/fresh.test/stop", None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A backend that answers with the head of the request it received.
+async fn echo_head_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (head, _) = read_head(&mut sock).await;
+                let out = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{head}",
+                    head.len()
+                );
+                let _ = sock.write_all(out.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// A pushed target may be another proxy, so a request forwarded to one is
+/// marked, and a marked request is never forwarded through the pushed table
+/// again: a table naming this proxy itself answers 421 at once instead of
+/// looping until the connection limit.
+#[tokio::test]
+async fn a_request_crosses_at_most_one_proxy_through_pushed_routes() {
+    let sites = tempfile::tempdir().unwrap();
+    let echo = echo_head_backend().await;
+    let admin = start(Opts {
+        sites: Some(sites.path()),
+        proxy: true,
+        ..Default::default()
+    })
+    .await;
+    let table = json!({
+        "index": 1,
+        "routes": {
+            "echo.test": [ { "url": format!("http://127.0.0.1:{echo}") } ],
+            "loop.test": [ { "url": format!("http://127.0.0.1:{}", admin.proxy_port) } ]
+        }
+    });
+    let (status, body) = admin
+        .call("PUT", "/api/v1/routing-table", Some(&table.to_string()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let get = |host: &'static str, forged: bool| {
+        let port = admin.proxy_port;
+        async move {
+            let mut request = reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/"))
+                .header("Host", host)
+                .timeout(Duration::from_secs(10));
+            if forged {
+                request = request.header("X-Soli-Proxy-Hop", "1");
+            }
+            let resp = request.send().await.unwrap();
+            (resp.status().as_u16(), resp.text().await.unwrap())
+        }
+    };
+
+    // The pushed target is told the request crossed a proxy.
+    let (status, head) = get("echo.test", false).await;
+    assert_eq!(status, 200);
+    assert!(
+        head.to_ascii_lowercase().contains("x-soli-proxy-hop: 1"),
+        "{head}"
+    );
+
+    // A table that points back at this proxy: forwarded once, then refused.
+    let started = Instant::now();
+    let (status, _) = get("loop.test", false).await;
+    assert_eq!(status, 421);
+    assert!(started.elapsed() < Duration::from_secs(5), "it looped");
+
+    // A client's own marker only keeps its request from being forwarded.
+    let (status, _) = get("echo.test", true).await;
+    assert_eq!(status, 421);
 }
 
 /// ACME tokens pushed through the admin API are read back in the shape `PUT`

@@ -316,6 +316,54 @@ fn check_config(
         }
     }
 
+    // A scope default that does not parse is dropped at startup, so the
+    // fleet runs with no ceiling where one was written: an error here.
+    if let Some(memory) = &cfg.apps.default_memory {
+        if let Err(e) = crate::app::parse_memory(memory) {
+            report.error(
+                file,
+                None,
+                format!("[apps] default_memory = {e}; apps would get no memory ceiling"),
+            );
+        }
+    }
+    if let Some(cpus) = cfg.apps.default_cpus {
+        if !cpus.is_finite() || cpus <= 0.0 || cpus > 1024.0 {
+            report.error(
+                file,
+                None,
+                format!("[apps] default_cpus = {cpus}: expected cores above 0, at most 1024"),
+            );
+        }
+    }
+    if cfg.apps.default_tasks_max == Some(0) {
+        report.error(
+            file,
+            None,
+            "[apps] default_tasks_max = 0 would let no app start",
+        );
+    }
+    let scoped = cfg.apps.systemd_scope();
+    let limited = cfg.apps.default_memory.is_some()
+        || cfg.apps.default_cpus.is_some()
+        || cfg.apps.default_tasks_max.is_some();
+    if limited && !scoped {
+        report.warn(
+            file,
+            None,
+            "[apps] default_memory, default_cpus and default_tasks_max apply only with \
+             systemd_scope = true: apps run without these ceilings",
+        );
+    }
+    if scoped && which_systemd_run().is_none() {
+        report.error(
+            file,
+            None,
+            "[apps] systemd_scope = true, but systemd-run is not on PATH: no native app \
+             would start",
+        );
+    }
+
     let (start, end) = cfg.apps.app_port_range();
     let reserved = crate::app::proxy_listener_ports(cfg);
     if let Some(problem) = crate::app::port_range_problem(start, end, &reserved) {
@@ -443,7 +491,8 @@ pub fn check_sites(
     .with_tenant_env(
         cfg.apps.tenant_proxy_env(),
         cfg.apps.tenant_proxy_env_credentials(),
-    );
+    )
+    .with_systemd_scope(crate::app::scope_defaults(&cfg.apps));
     let reserved = crate::app::proxy_listener_ports(cfg);
     let platform_range = cfg.apps.app_port_range();
 
@@ -577,6 +626,15 @@ pub fn check_installation(conf_path: &Path, sites_dir: &Path, dev_mode: bool) ->
     report
 }
 
+/// `systemd-run` on `PATH`, as the spawn will look it up.
+fn which_systemd_run() -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("systemd-run"))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +708,28 @@ mod tests {
         );
         assert!(parsed.is_none());
         assert_eq!(report.problems[0].line, Some(3), "{:#?}", report.problems);
+    }
+
+    #[test]
+    fn scope_settings_are_checked() {
+        let dir = TempDir::new().unwrap();
+        let mut report = Report::default();
+        check_sources(
+            ("proxy.conf", "example.com -> http://127.0.0.1:3000\n"),
+            (
+                "config.toml",
+                "[server]\nbind = \"127.0.0.1:8080\"\nhttps_port = 8443\n\
+                 [apps]\ndefault_memory = \"lots\"\ndefault_cpus = 0.0\ndefault_tasks_max = 0\n",
+            ),
+            dir.path(),
+            &mut report,
+        );
+        let text: Vec<String> = report.problems.iter().map(|p| p.to_string()).collect();
+        let has = |needle: &str| text.iter().any(|t| t.contains(needle));
+        assert!(has("default_memory = \"lots\""), "{text:#?}");
+        assert!(has("default_cpus = 0"), "{text:#?}");
+        assert!(has("default_tasks_max = 0"), "{text:#?}");
+        assert!(has("apply only with systemd_scope = true"), "{text:#?}");
     }
 
     #[test]

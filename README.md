@@ -1364,8 +1364,9 @@ before.
 Apps survive because nothing ties them to the proxy: native apps run in their own session
 (`setsid`), with no parent-death signal, stdin on `/dev/null` and stdout/stderr written straight
 to `run/logs/<app>/<slot>.log` — never to a pipe the proxy holds, so they cannot die of SIGPIPE
-when it exits. Containers belong to the Docker daemon. Under systemd the unit needs
-`KillMode=process`, which `scripts/soli-proxy.service` sets: the default kills the whole cgroup,
+when it exits. Containers belong to the Docker daemon, and with
+[`systemd_scope`](#a-systemd-scope-per-app) native apps live in scopes of their own. Otherwise,
+under systemd the unit needs `KillMode=process`, which `scripts/soli-proxy.service` sets: the default kills the whole cgroup,
 apps included (`mixed` too, with SIGKILL), and the next proxy then has nothing to adopt. A proxy
 that is a unit's main process checks this at startup and logs a warning naming the fix when the
 unit would kill its apps (unless `[apps] stop_on_shutdown = true`, where it stops them anyway).
@@ -1475,6 +1476,10 @@ admin = "$2b$12$..."   # generate with: hash-password (cost 4..=13)
 | `domains` | list of strings | `[]` | More hosts the app serves besides `domain`, each with its certificate. See [Several domains](#several-domains). |
 | `redirect_from` | list of strings | `[]` | Hosts that redirect to `https://<domain><path>?<query>`, without waking the app. See [Several domains](#several-domains). |
 | `redirect_status` | int | `301` | The status of those redirects: `301`, `302`, `307` or `308`. |
+| `memory` | string | `[apps] default_memory` | Memory ceiling under [`systemd_scope`](#a-systemd-scope-per-app): bytes, or a number with `K`, `M`, `G` or `T` (at least `1M`). |
+| `cpus` | float | `[apps] default_cpus` | CPU ceiling in cores under `systemd_scope`: `1.5` is `CPUQuota=150%`. |
+| `tasks_max` | int | `[apps] default_tasks_max` | Most processes and threads under `systemd_scope` (`TasksMax=`). |
+| `[env]` | table | _empty_ | Variables added to the app's environment. See [The app's environment](#the-apps-environment). |
 | `[bots]` | table | — | `enabled = false` (none of `[bots]` on this site) or `true` (on here even when off globally), `traps = false` (requests to this app never ban anyone) or `true`, and `block_agents` replacing `config.toml`'s list. See [Bots and scanners](#bots-and-scanners). |
 | `start_script` | string | auto-detected (see below) | Command used to launch the app. Supports `$PORT` and `$WORKERS` substitution. Parsed without a shell — no pipes/redirects/globs. |
 | `stop_script` | string | _none_ | Optional command to run when stopping the app. |
@@ -1688,7 +1693,24 @@ A short allowlist also survives the clear, when it is set on the proxy:
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | Custom CA bundle. |
 
 Anything else stays cleared. Put per-app configuration in the app's own `.env`,
-not in the proxy's environment.
+or in `app.infos`'s `[env]`, not in the proxy's environment:
+
+```toml
+# app.infos
+[env]
+DATABASE_URL = "postgres://shop@10.0.0.5/shop"
+STATE_DIR = "/var/lib/shop"
+
+[production.env]
+LOG_LEVEL = "warn"      # merged into [env] when the proxy runs without --dev
+```
+
+`[env]` comes last, so it replaces a variable the proxy set or passed through (`HOME`, `TZ`, an
+egress proxy) rather than adding a second copy. `PORT` and `WORKERS` are the proxy's and an
+`app.infos` that sets them fails to load, as does a name that is not a variable name. A container
+gets `[env]` as `-e` flags, winning over the passed-through variables in the same way. Changing
+`[env]` changes the app's launch: a proxy restart restarts the app rather than adopting it with the
+old values.
 
 A Docker app gets the same treatment, minus the entries that name a host path: the proxy-family
 variables, `SOLI_RELEASE_BASE_URL` and `SOLI_NO_PIN` are passed as `-e` flags into the
@@ -1758,6 +1780,42 @@ If `start_script` is omitted, the proxy tries to infer one from the app director
   - `health_check` → `/`
 
 If no `start_script` is set and neither layout is detected, deployment fails with `No start script configured`.
+
+## A systemd scope per app
+
+```toml
+[apps]
+systemd_scope = true      # default false
+default_memory = "1G"     # app.infos `memory`, `cpus`, `tasks_max` override these
+default_cpus = 2.0
+default_tasks_max = 512
+```
+
+With `systemd_scope`, every native app is started through `systemd-run --scope` in a scope of its
+own, `soli-app-<slot>-<app>-<ms>.scope` under `soli-apps.slice`, with `MemoryMax=`, `CPUQuota=` and
+`TasksMax=` from the settings above. A runaway app is then killed by the kernel at its own ceiling
+instead of taking the host's memory, and `systemctl status soli-apps.slice` shows the fleet's apps
+with their usage.
+
+Nothing else about supervision changes. A scope is registered for the PID of `systemd-run`, which
+then `exec`s the app, so the process the proxy spawned *is* the app: the same PID, session and
+process group, the same log files, the same exit monitoring, and adoption across proxy restarts
+works as before. `systemd-run` switches to the app's `user` itself, after registering the scope;
+the proxy therefore runs as root to use the system manager. A proxy that is not root (a developer
+machine) asks its own user manager, with `--user`. The scope also takes the app out of the proxy's
+own cgroup, so no `KillMode=` of the proxy's unit can stop it.
+
+- An instance started before `systemd_scope` was turned on is not adopted at the next proxy start:
+  its launch changed, so it is restarted into a scope. So is an app whose ceiling changed.
+- Containers are not affected: Docker gives them a cgroup, with `docker_options` or the tenant
+  limits below.
+- The scope is collected once the app exits, so stopped slots leave nothing in
+  `systemctl list-units`.
+- `soli-proxy check` reports a default that does not parse (the proxy starts without that ceiling
+  and logs an error), defaults set without `systemd_scope`, and a missing `systemd-run`.
+
+A scope limits resources; it is not a sandbox. The app still reads what its `user` can read: for
+untrusted code, use the multi-tenant mode below.
 
 ## Multi-Tenant Mode (untrusted apps)
 
@@ -2008,6 +2066,26 @@ proxy routes them without supervising them.
   `noauth` and the forward-auth URL and headers, never hashes. The pusher authenticates as the
   admin, so a pushed `forward` URL is trusted like a `proxy.conf` route and is not checked
   against `[forward_auth] allowed_urls`.
+
+### A target that is another proxy
+
+A target may be another node's proxy (`http://10.0.0.12:80`) rather than a workload's raw port.
+That proxy serves the domain from the app it runs itself, swaps its blue/green slots without the
+pusher re-pushing, and wakes the app from scale to zero, none of which a raw port can do.
+
+- **One hop at most.** Every request forwarded to a pushed target carries
+  `X-Soli-Proxy-Hop: 1`. A request that arrives with it is served by a local app or answered
+  `421`, and never forwarded through the pushed table again, so a table that names the proxy
+  itself, or two proxies pointing at each other, cannot loop. The header is removed at the door:
+  no backend sees a client's copy, and a client sending it only keeps its own request from being
+  forwarded.
+- **List the cluster in `trusted_proxies`** on every proxy (for example `["10.0.0.0/8"]`).
+  The receiving proxy then takes the client address from the forwarding proxy's
+  `X-Forwarded-For`, so rate limits, logs and `[maintenance] allow_ips` see the real client, and
+  its `X-Forwarded-Proto`, so `force_https` does not redirect a request the first proxy already
+  received over HTTPS. See [Client IP behind a proxy or CDN](#client-ip-behind-a-proxy-or-cdn).
+- **`auth` is enforced where the app runs.** The receiving proxy applies the app's own `[auth]`
+  from its `app.infos`, so pushing `auth` for such a domain only repeats the check.
 
 ## Deploy Trigger File (`restart.txt`)
 

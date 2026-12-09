@@ -3168,6 +3168,16 @@ async fn handle_request_inner(
     {
         let host = original_host(&req);
         crate::proxy_headers::strip_hop_by_hop(req.headers_mut());
+        // Recorded, then removed: no backend sees a client's copy, and the
+        // routing below sends a request that already crossed a proxy to a
+        // local app only (see `HOP_HEADER`).
+        if req
+            .headers_mut()
+            .remove(crate::app::external::HOP_HEADER)
+            .is_some()
+        {
+            req.extensions_mut().insert(crate::app::external::Hopped);
+        }
         crate::proxy_headers::set_forwarding_headers_for(
             req.headers_mut(),
             client_info.as_ref(),
@@ -4018,10 +4028,26 @@ async fn handle_websocket_request(
         }
         None => {
             if let (Some(ref manager), Some(ref h)) = (app_manager, host) {
+                let hopped = req
+                    .extensions()
+                    .get::<crate::app::external::Hopped>()
+                    .is_some();
                 if let Some(crate::app::AppTarget {
-                    target, auth, open, ..
-                }) = manager.resolve_app_request(h, &|_| true).await
+                    target,
+                    auth,
+                    open,
+                    app,
+                    ..
+                }) = manager.resolve_app_request_via(h, &|_| true, !hopped).await
                 {
+                    // A pushed target may be another proxy: tell it this
+                    // upgrade already crossed one.
+                    if app.is_none() {
+                        req.headers_mut().insert(
+                            crate::app::external::HOP_HEADER,
+                            hyper::header::HeaderValue::from_static("1"),
+                        );
+                    }
                     // Counted as a visitor, and as a WebSocket until the
                     // tunnel closes.
                     let client_ip = crate::edge::client_ip(req.extensions());
@@ -5140,7 +5166,12 @@ async fn handle_regular_request(
                 // which is what `base_url` below records failures under.
                 let available = |url: &str| circuit_breaker.is_available(url);
                 // One resolution — target, app and auth from the same entry;
-                // it also wakes an app asleep, holding this request.
+                // it also wakes an app asleep, holding this request. A request
+                // that already crossed a proxy is for a local app only.
+                let hopped = req
+                    .extensions()
+                    .get::<crate::app::external::Hopped>()
+                    .is_some();
                 if let Some(crate::app::AppTarget {
                     target,
                     standby,
@@ -5148,8 +5179,18 @@ async fn handle_regular_request(
                     auth,
                     compress,
                     open,
-                }) = manager.resolve_app_request(h, &available).await
+                }) = manager
+                    .resolve_app_request_via(h, &available, !hopped)
+                    .await
                 {
+                    // Every attempt at a pushed target, retries included,
+                    // carries the marker: the target may be another proxy.
+                    if served_app.is_none() {
+                        req.headers_mut().insert(
+                            crate::app::external::HOP_HEADER,
+                            hyper::header::HeaderValue::from_static("1"),
+                        );
+                    }
                     if let (Some(open), Some(ip)) =
                         (&open, crate::edge::client_ip(req.extensions()))
                     {

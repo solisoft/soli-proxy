@@ -244,6 +244,90 @@ pub struct AppConfig {
     /// The status of those redirects: 301 (the default), 302, 307 or 308.
     #[serde(default)]
     pub redirect_status: Option<u16>,
+    /// Memory ceiling, as systemd's `MemoryMax=`: bytes, or a number with
+    /// `K`, `M`, `G` or `T`. Applied when `[apps] systemd_scope` starts the
+    /// app in a scope of its own; overrides `[apps] default_memory`.
+    #[serde(default)]
+    pub memory: Option<String>,
+    /// CPU ceiling in cores (`1.5` is `CPUQuota=150%`), under the same
+    /// condition; overrides `[apps] default_cpus`.
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    /// Most processes and threads the app may have (`TasksMax=`), under the
+    /// same condition; overrides `[apps] default_tasks_max`.
+    #[serde(default)]
+    pub tasks_max: Option<u32>,
+    /// `[env]`: variables added to the app's environment, after the proxy's
+    /// own. `PORT` and `WORKERS` are the proxy's and cannot be set here.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// `[apps] systemd_scope` as the deployment manager takes it: the default
+/// ceilings when native apps start in scopes, `None` when they do not.
+pub(crate) fn scope_defaults(
+    apps: &crate::config::AppsTomlConfig,
+) -> Option<deployment::ScopeLimits> {
+    apps.systemd_scope().then(|| {
+        deployment::ScopeLimits::defaults(
+            apps.default_memory.as_deref(),
+            apps.default_cpus,
+            apps.default_tasks_max,
+        )
+    })
+}
+
+/// Most variables `[env]` may set.
+const MAX_ENV_VARS: usize = 256;
+
+/// Variables the proxy sets for every app, which `[env]` may not replace:
+/// the slot's port is the proxy's to choose, and `WORKERS` mirrors `workers`.
+const RESERVED_ENV: [&str; 2] = ["PORT", "WORKERS"];
+
+/// A memory size as `MemoryMax=` takes it, in bytes: digits, then
+/// optionally one of `K`, `M`, `G`, `T` (powers of 1024, either case).
+/// Returned in bytes, so what reaches systemd never depends on its suffix
+/// parsing.
+pub(crate) fn parse_memory(value: &str) -> Result<u64, anyhow::Error> {
+    let value = value.trim();
+    let (digits, shift) = match value.char_indices().last() {
+        Some((at, c)) if c.is_ascii_alphabetic() => {
+            let shift = match c.to_ascii_uppercase() {
+                'K' => 10,
+                'M' => 20,
+                'G' => 30,
+                'T' => 40,
+                _ => anyhow::bail!("{value:?}: the unit must be K, M, G or T"),
+            };
+            (&value[..at], shift)
+        }
+        _ => (value, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("{value:?} is not a size: digits, then K, M, G or T");
+    }
+    let number: u64 = digits
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{value:?} is too large"))?;
+    let bytes = number
+        .checked_mul(1u64 << shift)
+        .ok_or_else(|| anyhow::anyhow!("{value:?} is too large"))?;
+    // Below a megabyte no runtime starts, and the app would be OOM-killed in
+    // a loop that looks like a crash in the app.
+    if bytes < 1 << 20 {
+        anyhow::bail!("{value:?} is below 1M, too little for any app to start");
+    }
+    Ok(bytes)
+}
+
+/// Whether `name` can be an environment variable: a letter or `_`, then
+/// letters, digits and `_`.
+pub(crate) fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Most hosts `domains` or `redirect_from` may list.
@@ -253,6 +337,43 @@ impl AppConfig {
     /// The redirect status for `redirect_from` hosts.
     pub fn redirect_status(&self) -> u16 {
         self.redirect_status.unwrap_or(301)
+    }
+
+    /// Check `memory`, `cpus`, `tasks_max` and `[env]`.
+    ///
+    /// Refused rather than ignored: a limit that does not parse would
+    /// otherwise start the app with no limit at all, and an `[env]` entry the
+    /// app expects would be missing without a word.
+    fn validate_runtime(&self) -> Result<(), anyhow::Error> {
+        if let Some(memory) = &self.memory {
+            parse_memory(memory).map_err(|e| anyhow::anyhow!("memory = {e}"))?;
+        }
+        if let Some(cpus) = self.cpus {
+            if !cpus.is_finite() || cpus <= 0.0 || cpus > 1024.0 {
+                anyhow::bail!("cpus = {cpus}: expected a number of cores above 0, at most 1024");
+            }
+        }
+        if self.tasks_max == Some(0) {
+            anyhow::bail!("tasks_max = 0 would let the app start nothing, not even itself");
+        }
+        if self.env.len() > MAX_ENV_VARS {
+            anyhow::bail!(
+                "[env] sets {} variables; at most {MAX_ENV_VARS}",
+                self.env.len()
+            );
+        }
+        for (name, value) in &self.env {
+            if !is_env_name(name) {
+                anyhow::bail!("[env] {name:?} is not a variable name (letters, digits, _)");
+            }
+            if RESERVED_ENV.contains(&name.as_str()) {
+                anyhow::bail!("[env] cannot set {name}: the proxy sets it for every app");
+            }
+            if value.contains('\0') {
+                anyhow::bail!("[env] {name} contains a NUL byte");
+            }
+        }
+        Ok(())
     }
 
     /// Check `domains`, `redirect_from` and `redirect_status`, lowercasing
@@ -335,6 +456,10 @@ impl Default for AppConfig {
             domains: Vec::new(),
             redirect_from: Vec::new(),
             redirect_status: None,
+            memory: None,
+            cpus: None,
+            tasks_max: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -362,7 +487,7 @@ const ENV_SECTIONS: [&str; 2] = ["development", "production"];
 ///
 /// `known_root_keys_match_app_config` fails if a field is added to
 /// `AppConfig` without being listed here.
-const KNOWN_ROOT_KEYS: [&str; 23] = [
+const KNOWN_ROOT_KEYS: [&str; 27] = [
     "name",
     "domain",
     "start_script",
@@ -386,6 +511,10 @@ const KNOWN_ROOT_KEYS: [&str; 23] = [
     "domains",
     "redirect_from",
     "redirect_status",
+    "memory",
+    "cpus",
+    "tasks_max",
+    "env",
 ];
 
 /// Parse an `app.infos`, folding in the overlay for the environment this proxy
@@ -703,6 +832,7 @@ impl AppInfo {
         }
         config.auth.validate()?;
         config.bots.validate()?;
+        config.validate_runtime()?;
         if multi_tenant && config.compress == Some(true) {
             // Opting in spends the operator's CPU, which is the operator's
             // call (`[compression] enabled`); opting out is the tenant's.
@@ -1887,6 +2017,7 @@ impl AppManager {
                 cfg.apps.tenant_proxy_env(),
                 cfg.apps.tenant_proxy_env_credentials(),
             )
+            .with_systemd_scope(scope_defaults(&cfg.apps))
             .with_spawn_registry(PathBuf::from(SPAWN_REGISTRY_FILE)),
         );
         let (event_tx, _) = broadcast::channel(32);
@@ -2236,6 +2367,18 @@ impl AppManager {
         host: &str,
         is_available: &(dyn Fn(&str) -> bool + Sync),
     ) -> Option<AppTarget> {
+        self.resolve_app_request_via(host, is_available, true).await
+    }
+
+    /// [`Self::resolve_app_request`], with `pushed` false for a request that
+    /// already crossed a proxy (see [`external::HOP_HEADER`]): only this
+    /// proxy's own apps answer it, never the cluster-pushed table.
+    pub async fn resolve_app_request_via(
+        &self,
+        host: &str,
+        is_available: &(dyn Fn(&str) -> bool + Sync),
+        pushed: bool,
+    ) -> Option<AppTarget> {
         // A derived claim is the weakest there is; in multi_tenant mode it is
         // tenant input and yields to a route the cluster pushed — and an app
         // that yields is neither counted as active nor woken for the request.
@@ -2279,6 +2422,9 @@ impl AppManager {
         // sides, and the node that actually holds the process has to win.
         // Preferring the pushed table would hand traffic to a workload that may
         // not have started yet.
+        if !pushed {
+            return None;
+        }
         self.external_routes
             .pick(host, is_available)
             .map(|target| AppTarget {
@@ -5679,6 +5825,10 @@ typo_here = true
             domains: vec!["preprod.example.com".to_string()],
             redirect_from: vec!["old.example.com".to_string()],
             redirect_status: Some(302),
+            memory: Some("512M".to_string()),
+            cpus: Some(1.5),
+            tasks_max: Some(256),
+            env: [("STATE_DIR".to_string(), "/var/lib/app".to_string())].into(),
         };
 
         let toml::Value::Table(table) = toml::Value::try_from(config).unwrap() else {
@@ -5689,6 +5839,43 @@ typo_here = true
         let mut known = KNOWN_ROOT_KEYS.to_vec();
         known.sort_unstable();
         assert_eq!(serialized, known);
+    }
+
+    #[test]
+    fn memory_sizes_are_read_in_bytes() {
+        assert_eq!(super::parse_memory("512M").unwrap(), 512 << 20);
+        assert_eq!(super::parse_memory("2g").unwrap(), 2 << 30);
+        assert_eq!(super::parse_memory("1048576").unwrap(), 1 << 20);
+        for bad in ["", "M", "12X", "1.5G", "-1G", "100K", "99999999999T"] {
+            assert!(super::parse_memory(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn runtime_settings_are_checked_at_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let load = |infos: &str| {
+            let path = site_with_app_infos(temp_dir.path(), "app.example.com", infos);
+            AppInfo::from_path(&path, false, false).map(|a| a.config)
+        };
+        let ok = load(
+            "memory = \"512M\"\ncpus = 1.5\ntasks_max = 128\n\n[env]\nMODE = \"prod\"\n\n[production.env]\nMODE = \"live\"\n",
+        )
+        .unwrap();
+        assert_eq!(ok.memory.as_deref(), Some("512M"));
+        assert_eq!(ok.cpus, Some(1.5));
+        assert_eq!(ok.env["MODE"], "live", "the overlay merges into [env]");
+
+        for (infos, needle) in [
+            ("memory = \"lots\"\n", "memory ="),
+            ("cpus = 0\n", "cpus = 0"),
+            ("tasks_max = 0\n", "tasks_max = 0"),
+            ("[env]\nPORT = \"80\"\n", "cannot set PORT"),
+            ("[env]\n\"1BAD\" = \"x\"\n", "not a variable name"),
+        ] {
+            let error = load(infos).unwrap_err().to_string();
+            assert!(error.contains(needle), "{infos:?}: {error}");
+        }
     }
 
     /// The overlay reaches apps through discovery, not only through the
