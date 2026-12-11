@@ -995,7 +995,7 @@ mod idle_signal_tests {
         let pid = std::process::id();
         let first = metrics.get_process_stats(pid).expect("own process");
         let rss = first.memory_rss_bytes.expect("VmRSS");
-        assert!(rss > 0 && rss % 1024 == 0, "{rss}");
+        assert!(rss > 0 && rss.is_multiple_of(1024), "{rss}");
         assert_eq!(first.cpu_percent, None);
 
         // Burn a little CPU so the second sample has ticks to difference.

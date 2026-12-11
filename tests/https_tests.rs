@@ -13,10 +13,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use soli_proxy::app::external::ExternalRoutes;
+use soli_proxy::app::{AppManager, PortManager};
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
+use soli_proxy::config::Target;
 use soli_proxy::{
     new_challenge_store, new_metrics, ConfigManager, ProxyServer, ShutdownCoordinator, TlsManager,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +65,8 @@ async fn spawn_backend() -> u16 {
 struct Proxy {
     http: u16,
     https: u16,
+    /// Set by `start_proxy_with_apps` only.
+    apps: Option<Arc<AppManager>>,
     shutdown: ShutdownCoordinator,
     _dir: TempDir,
 }
@@ -74,6 +80,15 @@ impl Drop for Proxy {
 /// Start a proxy serving `conf` over HTTP and HTTPS. `tls_extra` lands in
 /// `[tls]`; `toml_extra` follows as further sections.
 async fn start_proxy(conf: &str, tls_extra: &str, toml_extra: &str) -> Proxy {
+    start(conf, tls_extra, toml_extra, false).await
+}
+
+/// As `start_proxy`, with an app manager, so a test can push routes.
+async fn start_proxy_with_apps() -> Proxy {
+    start("", "", "", true).await
+}
+
+async fn start(conf: &str, tls_extra: &str, toml_extra: &str, with_apps: bool) -> Proxy {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let http = crate::common::unique_port();
@@ -96,6 +111,12 @@ async fn start_proxy(conf: &str, tls_extra: &str, toml_extra: &str) -> Proxy {
     tls.build().unwrap();
     let acceptor = TlsAcceptor::from(tls.server_config().unwrap().clone());
     let https_addr: SocketAddr = cfg.server.https_addr().unwrap();
+    let apps = with_apps.then(|| {
+        let sites = dir.path().join("sites");
+        std::fs::create_dir_all(&sites).unwrap();
+        let ports = Arc::new(PortManager::new(dir.path().join("run").to_str().unwrap()).unwrap());
+        Arc::new(AppManager::new(sites.to_str().unwrap(), ports, manager.clone(), false).unwrap())
+    });
     let shutdown = ShutdownCoordinator::new();
     let server = ProxyServer::with_https(
         manager.clone(),
@@ -106,7 +127,7 @@ async fn start_proxy(conf: &str, tls_extra: &str, toml_extra: &str) -> Proxy {
         new_challenge_store(),
         None,
         Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
-        None,
+        apps.clone(),
         None,
     )
     .unwrap();
@@ -127,6 +148,7 @@ async fn start_proxy(conf: &str, tls_extra: &str, toml_extra: &str) -> Proxy {
     Proxy {
         http,
         https,
+        apps,
         shutdown,
         _dir: dir,
     }
@@ -448,4 +470,75 @@ async fn a_failed_handshake_leaves_the_listener_serving() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+/// A backend that answers with the `Host` it was sent, in `X-Host`.
+async fn spawn_host_echo() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let host = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("host")
+                            .then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Host: {host}\r\nContent-Length: 2\r\n\
+                     Connection: close\r\n\r\nok"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// An HTTP/2 request carries its host in `:authority`, not in a `Host` header.
+/// Forwarded to a pushed instance — another node's proxy, which routes by
+/// Host — it must still name the domain: it used to go with the target's
+/// address as Host, and that proxy answered 421 for a domain it serves.
+#[tokio::test]
+async fn an_http2_request_to_a_pushed_domain_keeps_its_host() {
+    let backend = spawn_host_echo().await;
+    let proxy = start_proxy_with_apps().await;
+    let target = Target {
+        url: url::Url::parse(&format!("http://127.0.0.1:{backend}/")).unwrap(),
+        weight: 1,
+    };
+    assert!(proxy
+        .apps
+        .as_ref()
+        .unwrap()
+        .external_routes
+        .push(ExternalRoutes {
+            index: 1,
+            table: HashMap::from([("pushed.test".to_string(), vec![target])]),
+            auth: HashMap::new(),
+        }));
+    let resp = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve("pushed.test", ([127, 0, 0, 1], proxy.https).into())
+        .build()
+        .unwrap()
+        .get(format!("https://pushed.test:{}/", proxy.https))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.version(), reqwest::Version::HTTP_2);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-host"], "pushed.test");
 }

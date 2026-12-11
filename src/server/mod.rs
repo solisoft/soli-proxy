@@ -5247,6 +5247,17 @@ async fn handle_regular_request(
                     let (mut parts, body) = req.into_parts();
                     parts.extensions = http::Extensions::new();
 
+                    // An HTTP/2 request names its host in `:authority`, not in
+                    // a Host header. Forwarded as HTTP/1.1 without one, the
+                    // client wrote the target's address as Host, and a pushed
+                    // target — another node's proxy, which routes by Host —
+                    // answered 421 for the domain it serves.
+                    if !parts.headers.contains_key(hyper::header::HOST) {
+                        if let Ok(v) = HeaderValue::from_str(h) {
+                            parts.headers.insert(hyper::header::HOST, v);
+                        }
+                    }
+
                     // Same hygiene as the route path: hop-by-hop headers never
                     // cross (the client's went at the door; this catches any a
                     // script added).
