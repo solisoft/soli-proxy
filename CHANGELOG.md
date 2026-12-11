@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.13.10](https://github.com/solisoft/soli-proxy/compare/v1.13.9...v1.13.10) (2026-12-11)
+
+### Bug Fixes
+
+* **routing table: an HTTP/2 request keeps its host.** HTTP/2 names the host in `:authority`, not
+  in a `Host` header, and a request forwarded to a pushed target went out as HTTP/1.1 with the
+  target's address as Host. When the target was another node's proxy, which routes by Host, it
+  answered 421 for a domain it serves: in a cluster, a browser reaching a node that does not run
+  the app got a 421, while curl over HTTP/1.1 got the page. The domain is now sent as Host.
+
 ## [1.13.9](https://github.com/solisoft/soli-proxy/compare/v1.13.8...v1.13.9) (2026-12-09)
 
 ### Features
