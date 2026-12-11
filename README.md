@@ -254,6 +254,7 @@ websocket_max_bytes_per_direction = 1073741824
 retries = 1                     # retry a failed attempt on another target, when safe (0 = off)
 retry_on = ["connect", "error"] # may add "500", "502", "503", "504"
 # try_duration = "5s"           # no new attempt this long after the first
+# connect_timeout = "5s"        # connect timeout of every upstream (@connect_timeout per route)
 
 [health_checks]                 # active checks of proxy.conf targets (@health:/path per route)
 # default_path = "/healthz"     # check every rule's targets (a rule opts out with @health:off)
@@ -746,7 +747,7 @@ host are taken verbatim from the target.
 | `@compress:on` / `@compress:off` | Compress this route's responses, or never, whatever `[compression] enabled` says. See [Compression](#compression). |
 | `@retries:N` | Retries on another target, 0–10 (default `[upstream] retries`, 1). |
 | `@timeout:120s` | Time to the response headers, instead of `[limits] request_timeout`. |
-| `@connect_timeout:2s` | Connect timeout (default 5 s). |
+| `@connect_timeout:2s` | Connect timeout (default `[upstream] connect_timeout`, 5 s). |
 | `@h2` | Speak HTTP/2 to every target: ALPN `h2` over TLS, prior knowledge otherwise. |
 | `@tls_ca:/path/ca.pem` | Trust this CA bundle instead of the public roots (`https://` targets). |
 | `@tls_sni:name` | SNI sent, and name the certificate is verified for. |
@@ -912,6 +913,15 @@ somewhere is not retried elsewhere. `try_duration` stops retrying once that long
 rule with several targets keeps a copy of the request head for a possible retry (one header-map
 clone per request); `retries = 0` avoids it.
 
+**Connect timeout.** `[upstream] connect_timeout` (default `"5s"`; a duration with its unit, from
+`1ms` to `24h`) is how long an attempt waits for the upstream's TCP connection before it counts as a
+connect failure — and goes to the next target. It applies to every route without its own
+`@connect_timeout`: proxy.conf rules, managed apps, a cluster-pushed routing table, WebSocket
+upgrades. A machine that is switched off answers nothing (no RST), so each request relayed to it
+waits this long before its retry; on a LAN, where a connect takes milliseconds, `"1s"` or less
+cuts that wait. Too short and a slow-but-alive upstream is treated as down. A reload applies it to
+the next connection.
+
 **Active health checks.** `@health:/path` probes each of the rule's targets (`GET`, `User-Agent:
 soli-proxy-health-check`, through the rule's own TLS/HTTP-2/socket settings) every
 `@health_interval` or `[health_checks] interval`; `[health_checks] default_path` does it for every
@@ -954,7 +964,8 @@ WebSocket upgrades are tunnelled to the socket too. A Lua `on_route` override ca
 request at a socket.
 
 **Timeouts.** `@timeout` replaces `[limits] request_timeout` (time to the response headers, retries
-included) for its rule, longer or shorter; `@connect_timeout` replaces the 5 s connect timeout.
+included) for its rule, longer or shorter; `@connect_timeout` replaces `[upstream]
+connect_timeout` (5 s by default).
 
 ## Responses: compression, error pages, maintenance
 
@@ -1291,7 +1302,7 @@ listener addresses (`[server] bind`, `https_port`, `worker_threads`), the admin 
 routes, `force_https`, HSTS, timeouts, body-size limit, `log_endpoints`, admin credentials,
 `[forward_auth] timeout_secs`, `trusted_proxies`, `real_ip_header`, `request_id_header`,
 `[compression]`, `[maintenance]` allowlists, `[bots]` (bans are kept), `[error_pages]` (whose pages are re-read),
-`[upstream]` retries and the per-route upstream options (`@h2`, `@tls_*`, ...) — take effect on
+`[upstream]` retries and connect timeout and the per-route upstream options (`@h2`, `@tls_*`, ...) — take effect on
 the next request, `proxy_protocol` on the next connection, `[forward_auth] allowed_urls` at the
 next app discovery, and health checks are restarted to match within a second. Maintenance
 mode's on/off state is not configuration: a reload leaves it alone.

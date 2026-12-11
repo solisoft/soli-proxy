@@ -5,6 +5,8 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 /// Error type for outbound proxy request bodies (Incoming map + size limits).
@@ -16,7 +18,7 @@ pub type ProxyRequestBody = http_body_util::combinators::BoxBody<Bytes, BoxError
 /// The hyper client type used to proxy requests to backends.
 /// The `HttpsConnector` wrapper handles both `http://` and `https://`
 /// targets (TLS via rustls with webpki roots).
-pub type ProxyClient = Client<HttpsConnector<HttpConnector>, ProxyRequestBody>;
+pub type ProxyClient = Client<HttpsConnector<TcpConnector>, ProxyRequestBody>;
 
 /// An error reading the *inbound* request body — the client reset the
 /// stream, closed the connection mid-upload, or sent a malformed chunk.
@@ -106,12 +108,69 @@ pub struct ConnectionPool {
     client: ProxyClient,
 }
 
-/// Connect timeout of the shared pool, and of an upstream client whose route
-/// does not set `@connect_timeout`.
+/// Connect timeout of an upstream connection when neither `[upstream]
+/// connect_timeout` nor the route's `@connect_timeout` says otherwise.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The TCP connector every backend client starts from.
-pub(crate) fn tcp_connector(connect_timeout: Duration) -> HttpConnector {
+/// Where a [`TcpConnector`] takes its connect timeout from.
+#[derive(Clone)]
+pub enum ConnectTimeout {
+    /// Always this long: a rule's dedicated client, built for one option set.
+    Fixed(Duration),
+    /// Asked anew on every connect: the shared pool, which is built once at
+    /// startup and outlives reloads, reads `[upstream] connect_timeout` from
+    /// the configuration in force.
+    Live(Arc<dyn Fn() -> Duration + Send + Sync>),
+}
+
+/// The TCP connector every backend client starts from: hyper's
+/// `HttpConnector` (and its errors, which the retry logic classifies), with a
+/// connect timeout that may follow the live configuration.
+#[derive(Clone)]
+pub struct TcpConnector {
+    timeout: ConnectTimeout,
+    /// The connector for a `Fixed` timeout, built once.
+    fixed: Option<HttpConnector>,
+}
+
+impl TcpConnector {
+    pub fn new(timeout: ConnectTimeout) -> Self {
+        let fixed = match &timeout {
+            ConnectTimeout::Fixed(d) => Some(http_connector(*d)),
+            ConnectTimeout::Live(_) => None,
+        };
+        Self { timeout, fixed }
+    }
+}
+
+impl tower::Service<hyper::Uri> for TcpConnector {
+    type Response = <HttpConnector as tower::Service<hyper::Uri>>::Response;
+    type Error = <HttpConnector as tower::Service<hyper::Uri>>::Error;
+    type Future = <HttpConnector as tower::Service<hyper::Uri>>::Future;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // `HttpConnector` (with the getaddrinfo resolver) is always ready.
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: hyper::Uri) -> Self::Future {
+        match (&self.fixed, &self.timeout) {
+            (Some(connector), _) => connector.clone().call(dst),
+            // A fresh connector per connection — an `Arc` and a resolver
+            // handle, nothing next to a TCP handshake — so a reload that
+            // changes the timeout applies to the next connection.
+            (None, ConnectTimeout::Live(current)) => http_connector(current()).call(dst),
+            (None, ConnectTimeout::Fixed(d)) => http_connector(*d).call(dst),
+        }
+    }
+}
+
+/// A TCP connector with a fixed connect timeout.
+pub(crate) fn tcp_connector(connect_timeout: Duration) -> TcpConnector {
+    TcpConnector::new(ConnectTimeout::Fixed(connect_timeout))
+}
+
+fn http_connector(connect_timeout: Duration) -> HttpConnector {
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
     connector.set_keepalive(Some(Duration::from_secs(30)));
@@ -152,13 +211,20 @@ pub(crate) fn client_builder() -> hyper_util::client::legacy::Builder {
 }
 
 impl ConnectionPool {
-    /// Create a new connection pool with sensible defaults for reverse proxying.
+    /// Create a new connection pool with sensible defaults for reverse
+    /// proxying, connecting within [`DEFAULT_CONNECT_TIMEOUT`].
     pub fn new() -> Self {
+        Self::with_connect_timeout(ConnectTimeout::Fixed(DEFAULT_CONNECT_TIMEOUT))
+    }
+
+    /// The same, with its connect timeout from `timeout` — the server passes
+    /// a `Live` one reading `[upstream] connect_timeout`.
+    pub fn with_connect_timeout(timeout: ConnectTimeout) -> Self {
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
             .enable_http1()
-            .wrap_connector(tcp_connector(DEFAULT_CONNECT_TIMEOUT));
+            .wrap_connector(TcpConnector::new(timeout));
 
         let client = client_builder().build(https);
 

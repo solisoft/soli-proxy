@@ -1,7 +1,8 @@
 //! Dedicated upstream clients, one per distinct option set.
 //!
 //! The shared pool (`crate::pool`) speaks HTTP/1.1 over TCP, verifies TLS
-//! against the public roots and connects within 5 s. A rule that needs
+//! against the public roots and connects within `[upstream] connect_timeout`
+//! (5 s unless configured). A rule that needs
 //! anything else — HTTP/2, its own CA, no verification, another SNI, a client
 //! certificate, a Unix socket, another connect timeout — gets a client built
 //! for exactly that, when the configuration loads. Clients are kept in a
@@ -169,7 +170,9 @@ fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
 impl ClientKey {
     /// The key for a rule's TCP targets. Reads the TLS files the options
     /// name — here, once, and not under the registry lock.
-    pub(crate) fn for_options(opts: &UpstreamOptions) -> Result<Self> {
+    /// `default_connect` is `[upstream] connect_timeout`, for a rule without
+    /// `@connect_timeout`.
+    pub(crate) fn for_options(opts: &UpstreamOptions, default_connect: Duration) -> Result<Self> {
         let ca = match &opts.tls_ca {
             Some(path) => Some(TlsFile::read(path, "@tls_ca")?),
             None => None,
@@ -183,7 +186,10 @@ impl ClientKey {
         };
         Ok(Self {
             h2: opts.h2,
-            connect_timeout_ms: opts.connect_timeout_ms,
+            connect_timeout_ms: Some(
+                opts.connect_timeout_ms
+                    .unwrap_or(default_connect.as_millis() as u64),
+            ),
             tls: TlsKey {
                 ca,
                 insecure: opts.tls_insecure,
@@ -194,9 +200,23 @@ impl ClientKey {
         })
     }
 
-    /// Whether this is exactly what the shared pool already is.
-    pub(crate) fn is_shared_default(&self) -> bool {
-        *self == Self::default()
+    /// Whether this is exactly what the shared pool already is — the pool
+    /// connects within `[upstream] connect_timeout`, `default_connect`.
+    pub(crate) fn is_shared_default(&self, default_connect: Duration) -> bool {
+        *self
+            == Self {
+                connect_timeout_ms: Some(default_connect.as_millis() as u64),
+                ..Self::default()
+            }
+    }
+
+    /// HTTP/2 with prior knowledge, default options and this connect timeout.
+    pub(crate) fn default_h2c(connect_timeout: Duration) -> Self {
+        Self {
+            connect_timeout_ms: Some(connect_timeout.as_millis() as u64),
+            ..Self::default()
+        }
+        .with_h2()
     }
 
     pub(crate) fn with_h2(&self) -> Self {
@@ -222,7 +242,7 @@ impl ClientKey {
 /// A hyper client for one option set.
 pub struct UpstreamClient {
     h2: bool,
-    /// `@connect_timeout`, or the 5 s default.
+    /// `@connect_timeout`, or `[upstream] connect_timeout`.
     connect_timeout: Duration,
     inner: Inner,
     /// For a TCP client with TLS options of its own: its TLS settings (without
@@ -474,21 +494,53 @@ mod tests {
     #[test]
     fn the_default_key_is_the_shared_pool() {
         let opts = UpstreamOptions::default();
-        assert!(ClientKey::for_options(&opts).unwrap().is_shared_default());
+        assert!(ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT)
+            .unwrap()
+            .is_shared_default(DEFAULT_CONNECT_TIMEOUT));
         let opts = UpstreamOptions {
             connect_timeout_ms: Some(2000),
             ..Default::default()
         };
-        assert!(!ClientKey::for_options(&opts).unwrap().is_shared_default());
+        assert!(!ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT)
+            .unwrap()
+            .is_shared_default(DEFAULT_CONNECT_TIMEOUT));
         let opts = UpstreamOptions {
             retries: Some(3),
             timeout_ms: Some(1000),
             ..Default::default()
         };
         assert!(
-            ClientKey::for_options(&opts).unwrap().is_shared_default(),
+            ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT)
+                .unwrap()
+                .is_shared_default(DEFAULT_CONNECT_TIMEOUT),
             "retries and the request timeout need no client of their own"
         );
+    }
+
+    #[test]
+    fn the_shared_pool_follows_the_configured_connect_timeout() {
+        let one_s = Duration::from_secs(1);
+        // No `@connect_timeout`: the shared pool, which connects within
+        // `[upstream] connect_timeout`, whatever it is.
+        let opts = UpstreamOptions::default();
+        let key = ClientKey::for_options(&opts, one_s).unwrap();
+        assert!(key.is_shared_default(one_s));
+        assert_eq!(key.connect_timeout(), one_s);
+        // A route's own timeout wins over the global one.
+        let opts = UpstreamOptions {
+            connect_timeout_ms: Some(3000),
+            ..Default::default()
+        };
+        let key = ClientKey::for_options(&opts, one_s).unwrap();
+        assert!(!key.is_shared_default(one_s));
+        assert_eq!(key.connect_timeout(), Duration::from_secs(3));
+        // ... and a dedicated client without one gets the global one.
+        let opts = UpstreamOptions {
+            h2: true,
+            ..Default::default()
+        };
+        let client = get_or_build(&ClientKey::for_options(&opts, one_s).unwrap()).unwrap();
+        assert_eq!(client.connect_timeout(), one_s);
     }
 
     #[test]
@@ -501,13 +553,14 @@ mod tests {
             tls_ca: Some(path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let first = ClientKey::for_options(&opts).unwrap();
+        let first = ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT).unwrap();
         let a = get_or_build(&first).unwrap();
-        let b = get_or_build(&ClientKey::for_options(&opts).unwrap()).unwrap();
+        let b =
+            get_or_build(&ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT).unwrap()).unwrap();
         assert!(Arc::ptr_eq(&a, &b), "same file, same client");
         let other = rcgen::generate_simple_self_signed(vec!["ca2.test".into()]).unwrap();
         std::fs::write(&path, other.serialize_pem().unwrap()).unwrap();
-        let second = ClientKey::for_options(&opts).unwrap();
+        let second = ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT).unwrap();
         assert_ne!(first, second, "a replaced CA file is a new option set");
     }
 
@@ -520,7 +573,7 @@ mod tests {
             tls_ca: Some(path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let key = ClientKey::for_options(&opts).unwrap();
+        let key = ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT).unwrap();
         assert!(get_or_build(&key).is_err());
     }
 
@@ -559,7 +612,7 @@ mod tests {
                 ..Default::default()
             };
             // A FIFO with no writer must not block: this returns at once.
-            let err = ClientKey::for_options(&opts)
+            let err = ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT)
                 .and_then(|key| get_or_build(&key).map(|_| ()))
                 .unwrap_err();
             assert_eq!(
@@ -583,7 +636,7 @@ mod tests {
             tls_ca: Some(path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let key = ClientKey::for_options(&opts).unwrap();
+        let key = ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT).unwrap();
         // Replaced after the key was made: the build does not read it again.
         std::fs::write(&path, "not a certificate").unwrap();
         assert!(get_or_build(&key).is_ok());
@@ -597,7 +650,8 @@ mod tests {
             h2: true,
             ..Default::default()
         };
-        let client = get_or_build(&ClientKey::for_options(&opts).unwrap()).unwrap();
+        let client =
+            get_or_build(&ClientKey::for_options(&opts, DEFAULT_CONNECT_TIMEOUT).unwrap()).unwrap();
         assert!(client.is_h2() && !client.is_unix());
     }
 }

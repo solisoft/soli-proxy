@@ -146,6 +146,7 @@ failure_status_codes = [502, 503, 504]  # HTTP codes that count as failures
 retries = 1                         # extra attempts, each on another target; 0 = off
 retry_on = ["connect", "error"]     # add "502", "503", "504" or "500" to retry those statuses
 # try_duration = "5s"               # stop retrying this long after the first attempt
+# connect_timeout = "5s"            # wait this long for a connection to an upstream (@connect_timeout per route)
 
 # Active health checks for proxy.conf targets (managed apps have their own).
 # A rule opts in with @health:/path (and @health_interval:10s); default_path

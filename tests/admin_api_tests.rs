@@ -952,6 +952,80 @@ async fn echo_head_backend() -> u16 {
     port
 }
 
+/// A port that behaves like a machine switched off: its SYNs go unanswered
+/// (no RST). A listener that never accepts, with its accept queue full — the
+/// kernel then drops further SYNs. The returned sockets keep it so.
+async fn blackholed_port() -> (u16, Vec<TcpStream>, tokio::net::TcpListener) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        match tokio::time::timeout(
+            Duration::from_millis(200),
+            TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => held.push(stream),
+            Ok(Err(e)) => panic!("the blackhole refused a connection: {e}"),
+            // A connect that hangs: the queue is full.
+            Err(_) => return (port, held, listener),
+        }
+    }
+    panic!("could not fill the accept queue of 127.0.0.1:{port}");
+}
+
+/// `[upstream] connect_timeout` applies to pushed routes: a relay to a target
+/// that does not answer SYNs gives up after it (not the 5 s default) and the
+/// `connect` retry takes the request to the other target.
+#[tokio::test]
+async fn a_pushed_route_to_a_dead_host_gives_up_within_the_connect_timeout() {
+    let sites = tempfile::tempdir().unwrap();
+    let (dead, _held, _listener) = blackholed_port().await;
+    let live = text_backend("live").await;
+    let admin = start(Opts {
+        sites: Some(sites.path()),
+        proxy: true,
+        toml: "[upstream]\nconnect_timeout = \"300ms\"\n",
+        ..Default::default()
+    })
+    .await;
+    let table = json!({
+        "index": 1,
+        "routes": { "relay.test": [
+            { "url": format!("http://127.0.0.1:{dead}"), "weight": 1 },
+            { "url": format!("http://127.0.0.1:{live}"), "weight": 1 },
+        ] }
+    });
+    let (status, body) = admin
+        .call("PUT", "/api/v1/routing-table", Some(&table.to_string()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // The table takes turns, so two requests in a row try the dead target
+    // first once (two failures stay under the circuit breaker's threshold).
+    let mut slowest = Duration::ZERO;
+    for _ in 0..2 {
+        let started = Instant::now();
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/", admin.proxy_port))
+            .header("Host", "relay.test")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "live");
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        slowest = slowest.max(took);
+    }
+    // One of them did wait on the dead target, for the configured 300 ms.
+    assert!(slowest >= Duration::from_millis(280), "slowest {slowest:?}");
+}
+
 /// A pushed target may be another proxy, so a request forwarded to one is
 /// marked, and a marked request is never forwarded through the pushed table
 /// again: a table naming this proxy itself answers 421 at once instead of

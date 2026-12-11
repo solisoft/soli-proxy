@@ -176,7 +176,7 @@ pub struct UpstreamOptions {
     /// `@retries:N` — overrides `[upstream] retries` for this rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
-    /// `@connect_timeout:2s` (default 5 s).
+    /// `@connect_timeout:2s` (default `[upstream] connect_timeout`, 5 s).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u64>,
     /// `@timeout:120s` — time to the response headers, overriding
@@ -240,6 +240,10 @@ struct RuleClients {
     /// (`None` for the shared pool), and its origin, for a Lua `on_route`
     /// override (see [`UpstreamOptions::client_for`]).
     targets: Vec<(String, Option<Arc<UpstreamClient>>, Option<Origin>)>,
+    /// The HTTP/2 client for a Lua override to an `h2c://` URL that is none
+    /// of the rule's origins, when `[upstream] connect_timeout` is not the
+    /// default (`None`: the process-wide default one).
+    default_h2c: Option<Arc<UpstreamClient>>,
 }
 
 /// Scheme, host and port: what decides whether a URL a hook substituted is
@@ -423,7 +427,14 @@ impl UpstreamOptions {
     /// Build the dedicated clients the rule's targets need (none when every
     /// target can use the shared pool). Reads `@tls_ca` / `@tls_client_cert`
     /// files, so an unreadable or invalid one fails the load.
-    fn resolve(&mut self, targets: &[crate::config::Target]) -> Result<()> {
+    ///
+    /// `default_connect` is `[upstream] connect_timeout`: the connect timeout
+    /// of a rule without `@connect_timeout`.
+    fn resolve(
+        &mut self,
+        targets: &[crate::config::Target],
+        default_connect: Duration,
+    ) -> Result<()> {
         self.validate(targets)?;
         if self.tls_insecure {
             tracing::warn!(
@@ -436,8 +447,8 @@ impl UpstreamOptions {
                  anyone on the path to it can read and alter the traffic"
             );
         }
-        let base = client::ClientKey::for_options(self)?;
-        let needs_tcp = !base.is_shared_default();
+        let base = client::ClientKey::for_options(self, default_connect)?;
+        let needs_tcp = !base.is_shared_default(default_connect);
         let tcp = needs_tcp.then(|| client::get_or_build(&base)).transpose()?;
         let any_h2c = targets.iter().any(|t| t.url.scheme() == "h2c");
         let h2c = if any_h2c {
@@ -462,7 +473,23 @@ impl UpstreamOptions {
                 origin_of(target.url.as_str()),
             ));
         }
-        self.runtime = Runtime(any.then(|| Arc::new(RuleClients { targets: built })));
+        // A Lua override to an `h2c://` URL outside the rule's own origins
+        // gets a default HTTP/2 client; with a non-default connect timeout,
+        // one that honours it.
+        let default_h2c = if default_connect != crate::pool::DEFAULT_CONNECT_TIMEOUT {
+            any = true;
+            Some(client::get_or_build(&client::ClientKey::default_h2c(
+                default_connect,
+            ))?)
+        } else {
+            None
+        };
+        self.runtime = Runtime(any.then(|| {
+            Arc::new(RuleClients {
+                targets: built,
+                default_h2c,
+            })
+        }));
         Ok(())
     }
 
@@ -481,6 +508,7 @@ impl UpstreamOptions {
         let Some(rt) = &self.runtime.0 else {
             return h2c.then(client::default_h2c);
         };
+        let default_h2c = || rt.default_h2c.as_deref().unwrap_or(client::default_h2c());
         let own = match base_url {
             Some(base) => rt.targets.iter().find(|(url, _, _)| url == base),
             None => {
@@ -493,8 +521,8 @@ impl UpstreamOptions {
         match own {
             Some((_, client, _)) => client
                 .as_deref()
-                .or_else(|| (base_url.is_none() && h2c).then(client::default_h2c)),
-            None if base_url.is_none() && h2c => Some(client::default_h2c()),
+                .or_else(|| (base_url.is_none() && h2c).then(default_h2c)),
+            None if base_url.is_none() && h2c => Some(default_h2c()),
             None => None,
         }
     }
@@ -540,6 +568,7 @@ pub struct UpstreamTomlConfig {
     pub retries: Option<u32>,
     pub retry_on: Option<Vec<String>>,
     pub try_duration: Option<String>,
+    pub connect_timeout: Option<String>,
 }
 
 /// `[health_checks]` in config.toml.
@@ -580,6 +609,12 @@ pub struct UpstreamConfig {
     /// Stop retrying once this long has passed since the first attempt.
     #[serde(serialize_with = "serialize_opt_duration")]
     pub try_duration: Option<Duration>,
+    /// How long to wait for a connection to an upstream before the attempt
+    /// counts as a connect failure (and is retried when `retry_on` has
+    /// `connect`), for every route without `@connect_timeout` — routes from
+    /// proxy.conf, apps and a pushed routing table alike. Default 5 s.
+    #[serde(serialize_with = "serialize_duration")]
+    pub connect_timeout: Duration,
     /// Whether any rule has `@timeout` — when none does, the request path
     /// never looks for one.
     #[serde(skip)]
@@ -592,6 +627,7 @@ impl Default for UpstreamConfig {
             retries: 1,
             retry_on: RetryOn::default(),
             try_duration: None,
+            connect_timeout: crate::pool::DEFAULT_CONNECT_TIMEOUT,
             route_timeouts: false,
         }
     }
@@ -617,10 +653,17 @@ impl UpstreamConfig {
             .transpose()
             .context("[upstream] try_duration")?
             .map(Duration::from_millis);
+        let connect_timeout = match t.connect_timeout.as_deref() {
+            Some(v) => {
+                Duration::from_millis(parse_duration_ms(v).context("[upstream] connect_timeout")?)
+            }
+            None => crate::pool::DEFAULT_CONNECT_TIMEOUT,
+        };
         Ok(Self {
             retries,
             retry_on,
             try_duration,
+            connect_timeout,
             route_timeouts: false,
         })
     }
@@ -701,9 +744,10 @@ impl HealthChecksConfig {
 /// a rule change through the admin API.
 pub fn prepare(config: &mut crate::config::Config) -> Result<()> {
     let mut route_timeouts = false;
+    let default_connect = config.upstream.connect_timeout;
     for (i, rule) in config.rules.iter_mut().enumerate() {
         rule.upstream
-            .resolve(&rule.targets)
+            .resolve(&rule.targets, default_connect)
             .with_context(|| format!("route #{} ({:?})", i + 1, rule.matcher))?;
         route_timeouts |= rule.upstream.timeout_ms.is_some();
     }
@@ -909,6 +953,34 @@ mod tests {
     }
 
     #[test]
+    fn upstream_connect_timeout_defaults_to_5s_and_is_validated() {
+        let d = UpstreamConfig::from_toml(None).unwrap();
+        assert_eq!(d.connect_timeout, Duration::from_secs(5));
+        let t: UpstreamTomlConfig = toml::from_str("retries = 2\n").unwrap();
+        assert_eq!(
+            UpstreamConfig::from_toml(Some(&t)).unwrap().connect_timeout,
+            Duration::from_secs(5)
+        );
+        for (v, ms) in [("1s", 1000), ("750ms", 750), ("2m", 120_000)] {
+            let t: UpstreamTomlConfig =
+                toml::from_str(&format!("connect_timeout = \"{v}\"\n")).unwrap();
+            let c = UpstreamConfig::from_toml(Some(&t)).unwrap();
+            assert_eq!(c.connect_timeout, Duration::from_millis(ms), "{v}");
+        }
+        for bad in ["0s", "0ms", "1", "-1s", "1.5s", "25h", "soon", ""] {
+            let t: UpstreamTomlConfig =
+                toml::from_str(&format!("connect_timeout = \"{bad}\"\n")).unwrap();
+            let err = UpstreamConfig::from_toml(Some(&t)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("[upstream] connect_timeout"),
+                "{bad}: {err:#}"
+            );
+        }
+        // A number is not a duration.
+        assert!(toml::from_str::<UpstreamTomlConfig>("connect_timeout = 1\n").is_err());
+    }
+
+    #[test]
     fn health_section_defaults_and_validation() {
         let d = HealthChecksConfig::from_toml(None).unwrap();
         assert_eq!(d.default_path, None);
@@ -939,13 +1011,41 @@ mod tests {
             health: Some("/up".into()),
             ..Default::default()
         };
-        o.resolve(&targets).unwrap();
+        o.resolve(&targets, crate::pool::DEFAULT_CONNECT_TIMEOUT)
+            .unwrap();
         assert!(o.runtime.0.is_none());
         assert!(o.client_for(Some("http://a:1/"), "http://a:1/x").is_none());
         // A hook may still send a plain rule to an h2c URL.
         assert!(o
             .client_for(None, "h2c://grpc:50051/x")
             .is_some_and(|c| c.is_h2()));
+    }
+
+    #[test]
+    fn the_configured_connect_timeout_reaches_every_client() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let one_s = Duration::from_secs(1);
+        let targets = [target("http://a:1"), target("h2c://grpc:50051")];
+        let mut o = UpstreamOptions::default();
+        o.resolve(&targets, one_s).unwrap();
+        // A plain target stays on the shared pool, which follows the setting.
+        assert!(o.client_for(Some("http://a:1/"), "http://a:1/x").is_none());
+        let h2c = o
+            .client_for(Some("h2c://grpc:50051"), "h2c://grpc:50051/")
+            .unwrap();
+        assert_eq!(h2c.connect_timeout(), one_s);
+        // A hook's h2c URL elsewhere too, not the process-wide 5 s client.
+        let other = o.client_for(None, "h2c://elsewhere:50051/x").unwrap();
+        assert!(other.is_h2());
+        assert_eq!(other.connect_timeout(), one_s);
+        // `@connect_timeout` still wins.
+        let mut o = UpstreamOptions {
+            connect_timeout_ms: Some(250),
+            ..Default::default()
+        };
+        o.resolve(&targets, one_s).unwrap();
+        let own = o.client_for(Some("http://a:1/"), "http://a:1/x").unwrap();
+        assert_eq!(own.connect_timeout(), Duration::from_millis(250));
     }
 
     #[test]
@@ -957,7 +1057,8 @@ mod tests {
             target("http://plain:1"),
         ];
         let mut o = UpstreamOptions::default();
-        o.resolve(&targets).unwrap();
+        o.resolve(&targets, crate::pool::DEFAULT_CONNECT_TIMEOUT)
+            .unwrap();
         let unix = o
             .client_for(Some("unix:/run/a.sock"), "http://unix.invalid/")
             .unwrap();
@@ -972,7 +1073,9 @@ mod tests {
 
         // The same options elsewhere share the same clients (and pools).
         let mut other = UpstreamOptions::default();
-        other.resolve(&targets[..1]).unwrap();
+        other
+            .resolve(&targets[..1], crate::pool::DEFAULT_CONNECT_TIMEOUT)
+            .unwrap();
         let again = other
             .client_for(Some("unix:/run/a.sock"), "http://unix.invalid/")
             .unwrap();
@@ -990,8 +1093,11 @@ mod tests {
             tls_sni: Some("internal.example".into()),
             ..Default::default()
         };
-        o.resolve(&[target("https://backend.internal:8443")])
-            .unwrap();
+        o.resolve(
+            &[target("https://backend.internal:8443")],
+            crate::pool::DEFAULT_CONNECT_TIMEOUT,
+        )
+        .unwrap();
         let rule_client = o
             .client_for(
                 Some("https://backend.internal:8443/"),
@@ -1016,7 +1122,12 @@ mod tests {
             tls_ca: Some("/nonexistent/soli-proxy-test-ca.pem".into()),
             ..Default::default()
         };
-        let err = o.resolve(&[target("https://a.example")]).unwrap_err();
+        let err = o
+            .resolve(
+                &[target("https://a.example")],
+                crate::pool::DEFAULT_CONNECT_TIMEOUT,
+            )
+            .unwrap_err();
         assert!(format!("{:#}", err).contains("soli-proxy-test-ca.pem"));
     }
 }

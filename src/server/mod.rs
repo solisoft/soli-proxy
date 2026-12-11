@@ -1721,7 +1721,14 @@ impl ProxyServer {
 
         // One shared connection pool for every accept loop (HTTP + HTTPS).
         // Clones are cheap and share idle keep-alive sockets across listeners.
-        let shared_client = ConnectionPool::new().client();
+        // Its connect timeout is `[upstream] connect_timeout`, read from the
+        // configuration in force at each connect: the pool outlives reloads.
+        let live_config = self.config.clone();
+        let shared_client =
+            ConnectionPool::with_connect_timeout(crate::pool::ConnectTimeout::Live(Arc::new(
+                move || live_config.get_config().upstream.connect_timeout,
+            )))
+            .client();
         // Active health checks of static targets (`@health`,
         // `[health_checks]`), kept in step with every reload.
         crate::upstream::health::spawn(
@@ -4197,7 +4204,7 @@ async fn handle_websocket_request(
         });
     let connect_timeout = rule_client
         .map(|c| c.connect_timeout())
-        .unwrap_or(crate::pool::DEFAULT_CONNECT_TIMEOUT);
+        .unwrap_or(config.upstream.connect_timeout);
     // A failed connect or handshake counts against the target's breaker, a
     // 101 for it: `select_target` may have handed out a half-open probe.
     let breaker_key = ws_target

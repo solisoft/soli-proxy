@@ -1406,6 +1406,7 @@ failure_status_codes = [502, 503, 504]
 # retries = 1
 # retry_on = ["connect", "error"]   # may add "502", "503", "504", "500"
 # try_duration = "5s"
+# connect_timeout = "5s"            # per route: @connect_timeout
 
 # Active health checks of proxy.conf targets (@health:/path per route).
 # [health_checks]
