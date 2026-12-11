@@ -46,11 +46,31 @@
                     </p>
                 </div>
 
+                <!-- 1.13.11 -->
+                <div class="mb-10 reveal-on-scroll">
+                    <div class="flex items-center gap-3 mb-5 flex-wrap">
+                        <h2 class="text-2xl font-bold text-white font-mono">v1.13.11</h2>
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
+                        <span class="text-sm text-gray-500">2026-12-11</span>
+                    </div>
+
+                    <div class="space-y-4">
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white">The routing table is kept across a restart</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                Each pushed table applied is written to <code>run/routing-table.json</code>, owner-only. A proxy that starts serves it at once, through the same validation as a push, if it is less than an hour old: a restarted proxy used to answer 421 for every relayed domain until the cluster&rsquo;s next push. The cluster&rsquo;s first push after the start replaces it whatever its index.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- 1.13.10 -->
                 <div class="mb-10 reveal-on-scroll">
                     <div class="flex items-center gap-3 mb-5 flex-wrap">
                         <h2 class="text-2xl font-bold text-white font-mono">v1.13.10</h2>
-                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
                         <span class="text-sm text-gray-500">2026-12-11</span>
                     </div>
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.13.11](https://github.com/solisoft/soli-proxy/compare/v1.13.10...v1.13.11) (2026-12-11)
+
+### Features
+
+* **routing table: kept across a restart.** Each table pushed to `PUT /api/v1/routing-table` and
+  applied is written to `run/routing-table.json`, owner-only since it may carry bcrypt hashes of
+  pushed `auth`. A proxy that starts serves it at once, through the same validation as a push, if
+  it is less than an hour old: a restarted proxy used to answer 421 for every relayed domain until
+  the cluster's next push. The kept table does not count as pushed, so the cluster's first push
+  after the start replaces it whatever its index.
+
 ## [1.13.10](https://github.com/solisoft/soli-proxy/compare/v1.13.9...v1.13.10) (2026-12-11)
 
 ### Bug Fixes
