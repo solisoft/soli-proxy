@@ -1165,7 +1165,16 @@ async fn a_tenant_container_is_deployed_adopted_replaced_and_retired() {
         docker_calls()
     );
     assert!(eventually(Duration::from_secs(5), || async { !port_open(green) }).await);
-    assert!(!fake_docker_dir()
-        .join(format!("state/net-{network}"))
-        .exists());
+    // The fake docker logs `network rm` before it removes its state file:
+    // seen at once, the file was sometimes still there (flaky on CI).
+    let state = fake_docker_dir().join(format!("state/net-{network}"));
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            let state = state.clone();
+            async move { !state.exists() }
+        })
+        .await,
+        "{} still exists",
+        state.display()
+    );
 }
