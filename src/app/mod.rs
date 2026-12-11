@@ -2081,6 +2081,10 @@ impl AppManager {
             port_range,
             reserved_ports,
         };
+        // Next to the spawn registry: the run directory outlives a restart.
+        manager
+            .external_routes
+            .keep_in(manager.port_allocator.run_dir().join(external::STORE_FILE));
 
         Ok(manager)
     }

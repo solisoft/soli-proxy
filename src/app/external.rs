@@ -134,9 +134,88 @@ pub struct ExternalRouteTable {
     /// domain's instances. Shared by all domains: the order within one domain
     /// is still a rotation, and one counter is one atomic on the hot path.
     turn: std::sync::atomic::AtomicUsize,
+    /// Where the last table applied is kept, set by [`Self::keep_in`].
+    store: std::sync::OnceLock<std::path::PathBuf>,
 }
 
+/// The file the last pushed table is kept in, in the proxy's run directory.
+pub const STORE_FILE: &str = "routing-table.json";
+
+/// How old a kept table may be and still be served after a start. Past it, a
+/// table is more likely to name instances that moved than to save a request.
+pub const STORE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 impl ExternalRouteTable {
+    /// Keeps each applied table in `path`, and serves the one kept there now,
+    /// if there is one younger than [`STORE_MAX_AGE`].
+    ///
+    /// A proxy started with an empty table answered 421 for every domain it
+    /// relays until the cluster's next push, some seconds later; in a rolling
+    /// restart that was each node in turn. The kept table is served at once,
+    /// and it does not count as pushed: the cluster's first push after the
+    /// start replaces it whatever its index, as it always did.
+    pub fn keep_in(&self, path: std::path::PathBuf) {
+        let kept = Self::read_kept(&path);
+        if self.store.set(path).is_err() {
+            return;
+        }
+        if let Some(routes) = kept {
+            tracing::info!(
+                index = routes.index,
+                domains = routes.table.len(),
+                "serving the routing table kept from before the start, until the cluster pushes one"
+            );
+            *self.inner.write() = routes;
+        }
+    }
+
+    fn read_kept(path: &std::path::Path) -> Option<ExternalRoutes> {
+        let age = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()?
+            .elapsed()
+            .unwrap_or_default();
+        if age > STORE_MAX_AGE {
+            tracing::info!(path = %path.display(), "the kept routing table is too old to serve; waiting for a push");
+            return None;
+        }
+        let body = std::fs::read_to_string(path).ok()?;
+        match parse_table(&body) {
+            Ok(routes) => Some(routes),
+            Err(why) => {
+                tracing::warn!(path = %path.display(), %why, "ignoring the kept routing table");
+                None
+            }
+        }
+    }
+
+    /// Writes `body`, a table just applied, where [`Self::keep_in`] said.
+    /// Owner-only: it may carry the bcrypt hashes of pushed `auth`. Written
+    /// beside and renamed in, so a crash leaves the old table or the new one.
+    pub fn save(&self, body: &str) {
+        let Some(path) = self.store.get() else {
+            return;
+        };
+        let partial = path.with_extension("json.partial");
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&partial)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&partial, path)
+        })();
+        if let Err(e) = written {
+            tracing::warn!(path = %path.display(), error = %e, "could not keep the routing table");
+        }
+    }
+
     /// Replaces the table if `index` is newer. Returns whether it applied.
     ///
     /// Replaces rather than merges. A merge would make a route removable only
@@ -211,8 +290,163 @@ impl ExternalRouteTable {
     }
 }
 
+/// A routing table as `PUT /api/v1/routing-table` takes it, validated: the
+/// shape and rules are documented on that handler. The same parse serves a
+/// table read back from disk, so what is served after a start passed the
+/// checks a push does.
+pub fn parse_table(body: &str) -> Result<ExternalRoutes, String> {
+    let parsed: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return Err(format!("Invalid JSON: {}", e)),
+    };
+    let Some(index) = parsed.get("index").and_then(|v| v.as_u64()) else {
+        return Err("Missing index".to_string());
+    };
+    let Some(routes) = parsed.get("routes").and_then(|v| v.as_object()) else {
+        return Err("Missing routes".to_string());
+    };
+
+    let mut table = std::collections::HashMap::new();
+    for (host, targets) in routes {
+        let Some(list) = targets.as_array() else {
+            return Err(format!("routes[{}] is not an array", host));
+        };
+        let mut parsed_targets = Vec::new();
+        for target in list {
+            let Some(raw) = target.get("url").and_then(|v| v.as_str()) else {
+                return Err(format!("routes[{}] has a target with no url", host));
+            };
+            // Parsed here, not at use. A malformed URL rejected at push time is
+            // one error message for the pusher; the same URL rejected at
+            // request time is a 502 for a real user with no explanation.
+            let Ok(url) = raw.parse::<url::Url>() else {
+                return Err(format!("routes[{}] has an invalid url: {}", host, raw));
+            };
+            // The same rule a static route's target obeys: the proxy speaks
+            // HTTP to it, so `file://`, `unix:` or a host-less URL is a
+            // mistake (or an attempt) to refuse now, not a 502 to explain later.
+            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                return Err(format!(
+                    "routes[{}] target {} must be an http:// or https:// URL with a host",
+                    host, raw
+                ));
+            }
+            let weight = match target.get("weight") {
+                None => 100,
+                Some(w) => match w.as_u64().and_then(|w| u8::try_from(w).ok()) {
+                    Some(w) => w,
+                    None => {
+                        return Err(format!(
+                            "routes[{}] target {} has weight {}, expected an integer 0..=255",
+                            host, raw, w
+                        ))
+                    }
+                },
+            };
+            parsed_targets.push(crate::config::Target { url, weight });
+        }
+        table.insert(host.to_lowercase(), parsed_targets);
+    }
+
+    let mut auth = std::collections::HashMap::new();
+    if let Some(raw) = parsed.get("auth").filter(|v| !v.is_null()) {
+        let Some(entries) = raw.as_object() else {
+            return Err("auth must be an object keyed by domain".to_string());
+        };
+        for (host, section) in entries {
+            let host = host.to_lowercase();
+            if !table.contains_key(&host) {
+                return Err(format!("auth[{}] names a domain absent from routes", host));
+            }
+            let section: crate::app::AppAuth = match serde_json::from_value(section.clone()) {
+                Ok(section) => section,
+                Err(e) => return Err(format!("auth[{}]: {}", host, e)),
+            };
+            if let Err(e) = section.validate() {
+                return Err(format!("auth[{}]: {}", host, e));
+            }
+            if section.is_active() {
+                auth.insert(host, section);
+            }
+        }
+    }
+
+    Ok(ExternalRoutes { index, table, auth })
+}
+
 #[cfg(test)]
 mod tests {
+
+    const KEPT: &str =
+        r#"{"index": 7, "routes": {"a.test": [{"url": "http://10.0.0.2/", "weight": 1}]}}"#;
+
+    fn kept_in(dir: &std::path::Path) -> ExternalRouteTable {
+        let table = ExternalRouteTable::default();
+        table.keep_in(dir.join(STORE_FILE));
+        table
+    }
+
+    #[test]
+    fn a_table_applied_is_served_again_after_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = kept_in(dir.path());
+        assert!(before.push(parse_table(KEPT).unwrap()));
+        before.save(KEPT);
+        let after = kept_in(dir.path());
+        assert_eq!(after.snapshot().index, 7);
+        assert_eq!(
+            after.target("a.test").unwrap().url.as_str(),
+            "http://10.0.0.2/"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(STORE_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "it may hold auth hashes");
+        }
+        assert!(!dir.path().join("routing-table.json.partial").exists());
+    }
+
+    #[test]
+    fn the_kept_table_does_not_count_as_pushed() {
+        // The cluster's first push after a start is taken whatever its index,
+        // as before: a kept table must not make it a 409.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STORE_FILE), KEPT).unwrap();
+        let table = kept_in(dir.path());
+        assert!(table.push(routes(7, &[("b.test", "http://10.0.0.3/")])));
+        assert!(table.target("a.test").is_none());
+        assert!(!table.push(routes(7, &[("c.test", "http://10.0.0.4/")])));
+    }
+
+    #[test]
+    fn an_old_or_broken_kept_table_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE);
+        std::fs::write(&path, KEPT).unwrap();
+        let old = std::time::SystemTime::now() - STORE_MAX_AGE - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(kept_in(dir.path()).snapshot().table.is_empty());
+
+        std::fs::write(
+            &path,
+            r#"{"index": 1, "routes": {"a.test": [{"url": "file:///etc/passwd"}]}}"#,
+        )
+        .unwrap();
+        assert!(kept_in(dir.path()).snapshot().table.is_empty());
+        assert!(kept_in(&dir.path().join("absent"))
+            .snapshot()
+            .table
+            .is_empty());
+    }
     use super::*;
     use url::Url;
 

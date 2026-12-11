@@ -2066,6 +2066,12 @@ proxy routes them without supervising them.
   `noauth` and the forward-auth URL and headers, never hashes. The pusher authenticates as the
   admin, so a pushed `forward` URL is trusted like a `proxy.conf` route and is not checked
   against `[forward_auth] allowed_urls`.
+- **Kept across a restart.** Each table applied is written to `run/routing-table.json`, beside
+  the spawn registry, owner-only since it may carry the hashes above. A proxy that starts finds it
+  there and serves it at once, through the same validation as a push, if it is less than an hour
+  old: a restarted proxy used to answer `421` for every relayed domain until the next push. The
+  kept table does not count as pushed, so the cluster's first push after the start replaces it
+  whatever its index.
 
 ### A target that is another proxy
 

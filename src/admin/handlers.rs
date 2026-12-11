@@ -257,104 +257,19 @@ pub async fn get_aliases(state: &Arc<AdminState>) -> Response<BoxBody> {
 /// A stale push answers 409 rather than being silently ignored, so the pusher
 /// can tell "refused" from "applied".
 pub async fn put_routing_table(state: &Arc<AdminState>, body: &str) -> Response<BoxBody> {
-    use crate::app::external::ExternalRoutes;
-
     let Some(manager) = &state.app_manager else {
         return error_response(501, "App management not configured");
     };
-    let parsed: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => return error_response(400, &format!("Invalid JSON: {}", e)),
+    let routes = match crate::app::external::parse_table(body) {
+        Ok(routes) => routes,
+        Err(message) => return error_response(400, &message),
     };
-    let Some(index) = parsed.get("index").and_then(|v| v.as_u64()) else {
-        return error_response(400, "Missing index");
-    };
-    let Some(routes) = parsed.get("routes").and_then(|v| v.as_object()) else {
-        return error_response(400, "Missing routes");
-    };
-
-    let mut table = std::collections::HashMap::new();
-    for (host, targets) in routes {
-        let Some(list) = targets.as_array() else {
-            return error_response(400, &format!("routes[{}] is not an array", host));
-        };
-        let mut parsed_targets = Vec::new();
-        for target in list {
-            let Some(raw) = target.get("url").and_then(|v| v.as_str()) else {
-                return error_response(400, &format!("routes[{}] has a target with no url", host));
-            };
-            // Parsed here, not at use. A malformed URL rejected at push time is
-            // one error message for the pusher; the same URL rejected at
-            // request time is a 502 for a real user with no explanation.
-            let Ok(url) = raw.parse::<url::Url>() else {
-                return error_response(
-                    400,
-                    &format!("routes[{}] has an invalid url: {}", host, raw),
-                );
-            };
-            // The same rule a static route's target obeys: the proxy speaks
-            // HTTP to it, so `file://`, `unix:` or a host-less URL is a
-            // mistake (or an attempt) to refuse now, not a 502 to explain later.
-            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-                return error_response(
-                    400,
-                    &format!(
-                        "routes[{}] target {} must be an http:// or https:// URL with a host",
-                        host, raw
-                    ),
-                );
-            }
-            let weight = match target.get("weight") {
-                None => 100,
-                Some(w) => match w.as_u64().and_then(|w| u8::try_from(w).ok()) {
-                    Some(w) => w,
-                    None => {
-                        return error_response(
-                            400,
-                            &format!(
-                                "routes[{}] target {} has weight {}, expected an integer 0..=255",
-                                host, raw, w
-                            ),
-                        )
-                    }
-                },
-            };
-            parsed_targets.push(crate::config::Target { url, weight });
-        }
-        table.insert(host.to_lowercase(), parsed_targets);
-    }
-
-    let mut auth = std::collections::HashMap::new();
-    if let Some(raw) = parsed.get("auth").filter(|v| !v.is_null()) {
-        let Some(entries) = raw.as_object() else {
-            return error_response(400, "auth must be an object keyed by domain");
-        };
-        for (host, section) in entries {
-            let host = host.to_lowercase();
-            if !table.contains_key(&host) {
-                return error_response(
-                    400,
-                    &format!("auth[{}] names a domain absent from routes", host),
-                );
-            }
-            let section: crate::app::AppAuth = match serde_json::from_value(section.clone()) {
-                Ok(section) => section,
-                Err(e) => return error_response(400, &format!("auth[{}]: {}", host, e)),
-            };
-            if let Err(e) = section.validate() {
-                return error_response(400, &format!("auth[{}]: {}", host, e));
-            }
-            if section.is_active() {
-                auth.insert(host, section);
-            }
-        }
-    }
-
-    let count = table.len();
-    if manager
-        .external_routes
-        .push(ExternalRoutes { index, table, auth })
-    {
+    let index = routes.index;
+    let count = routes.table.len();
+    if manager.external_routes.push(routes) {
+        // Kept on disk, so a restart serves the cluster's routes at once
+        // instead of answering 421 until the next push.
+        manager.external_routes.save(body);
         ok_response(serde_json::json!({ "applied": true, "index": index, "domains": count }))
     } else {
         // 409, not 200-with-a-flag: the pusher has to be able to tell
