@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.13.12](https://github.com/solisoft/soli-proxy/compare/v1.13.11...v1.13.12) (2026-12-11)
+
+### Features
+
+* **upstream: a global connect timeout.** `[upstream] connect_timeout = "1s"` applies to every
+  upstream connection without its own `@connect_timeout`, pushed routing-table routes and managed
+  apps included. A switched-off machine drops packets without a reset, so a request relayed to it
+  used to wait the whole 5 s default before its connect retry reached another target. Unset, it
+  stays 5 s; a reload applies it to the next connection.
+
 ## [1.13.11](https://github.com/solisoft/soli-proxy/compare/v1.13.10...v1.13.11) (2026-12-11)
 
 ### Features
