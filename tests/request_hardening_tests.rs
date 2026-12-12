@@ -7,7 +7,7 @@ mod common;
 
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::{
-    new_challenge_store, new_metrics, ConfigManager, LuaEngine, ProxyServer, ShutdownCoordinator,
+    new_challenge_store, new_metrics, ConfigManager, ProxyServer, ShutdownCoordinator,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,12 +131,13 @@ async fn start_proxy(conf: &str, toml_extra: &str, scripts: &[(&str, &str)]) -> 
     .unwrap();
 
     let manager = Arc::new(ConfigManager::new(conf_path.to_str().unwrap()).unwrap());
+    #[cfg(feature = "scripting")]
     let engine = if scripts.is_empty() {
         None
     } else {
         let names: Vec<String> = scripts.iter().map(|(n, _)| n.to_string()).collect();
         Some(
-            LuaEngine::with_route_scripts(
+            soli_proxy::LuaEngine::with_route_scripts(
                 &scripts_dir,
                 1,
                 Duration::from_millis(100),
@@ -159,7 +160,10 @@ async fn start_proxy(conf: &str, toml_extra: &str, scripts: &[(&str, &str)]) -> 
         shutdown.clone(),
         new_metrics(),
         new_challenge_store(),
+        #[cfg(feature = "scripting")]
         engine,
+        #[cfg(not(feature = "scripting"))]
+        (),
         Arc::new(CircuitBreaker::new(cb_config)),
         None,
         None,
@@ -224,6 +228,7 @@ const WS_UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
 
 /// A route guarded by a Lua script must stay guarded for a WebSocket upgrade:
 /// the script's deny applies, and its header rewrite replaces the client's.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn websocket_upgrade_runs_the_route_scripts() {
     let (backend, mut seen) = spawn_backend().await;
@@ -281,6 +286,7 @@ async fn websocket_upgrade_runs_the_route_scripts() {
 }
 
 /// A route on_route hook that raises denies the upgrade too (fail closed).
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn websocket_upgrade_runs_route_on_route() {
     let (backend, mut seen) = spawn_backend().await;
@@ -375,6 +381,7 @@ async fn client_forwarding_headers_never_reach_the_backend() {
 }
 
 /// A client's `Connection: x-user` must not delete the x-user a script set.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn connection_listed_header_cannot_remove_a_script_header() {
     let (backend, mut seen) = spawn_backend().await;
@@ -401,6 +408,7 @@ async fn connection_listed_header_cannot_remove_a_script_header() {
 
 /// A deny with a status no HTTP response can carry is answered 500, rather
 /// than panicking the connection (which dropped it without a response).
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn lua_deny_with_an_impossible_status_answers_500() {
     let (backend, _seen) = spawn_backend().await;

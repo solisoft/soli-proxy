@@ -985,11 +985,16 @@ types = ["text/*", "application/json", "application/javascript", "image/svg+xml"
 The proxy compresses a backend's response when the client asks for it in `Accept-Encoding`
 (q-values honoured: `q=0` refuses a coding, `identity;q=…` or `*` ranks identity against
 them; a tie goes to the order of `algorithms`) and all of these hold: the backend did not
-already set `Content-Encoding`; the status is not 1xx, 204, 206 or 304; the `Content-Type` is in
+already set `Content-Encoding`; the status is not 1xx, 204, 205, 206 or 304; the `Content-Type` is in
 `types` (`type/*` for a whole type, `*+json` for a suffix; the default list covers text, JSON,
 JavaScript, XML, SVG, wasm, icons and TrueType/OpenType fonts) and is not `text/event-stream`;
-the `Content-Length`, when there is one, is at least `min_length`; and the response does not say
-`Cache-Control: no-transform`. A compressed response gets `Content-Encoding`, loses
+the `Content-Length`, when there is one, is at least `min_length`, and neither the request nor
+the response specifies `Cache-Control: no-transform`. The proxy also skips compression when
+the backend sends `Content-Digest`, `Repr-Digest`, `Digest` or `Content-MD5` in the headers or
+announces one of these fields in `Trailer`. It drops unannounced digest trailers if compression
+has already started.
+
+A compressed response gets `Content-Encoding`, loses
 `Content-Length` and `Accept-Ranges`, and a strong `ETag` becomes weak (`W/"…"`). Every response
 that *could* be compressed carries `Vary: Accept-Encoding`, even when this client did not ask —
 caches must keep the variants apart. A `HEAD` is never compressed (there is no body) but still

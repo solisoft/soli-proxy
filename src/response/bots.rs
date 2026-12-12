@@ -780,7 +780,7 @@ pub fn check<B>(
             .and_then(|h| h.to_str().ok())
             .or_else(|| req.uri().authority().map(|a| a.as_str()))
             .unwrap_or("");
-        let host = host_value.split(':').next().unwrap_or(host_value);
+        let host = crate::server::host_without_port(host_value);
         apps.and_then(|m| m.serving_route(host, crate::server::static_route(req, &config.rules)))
             .and_then(|r| r.bots.clone())
     } else {

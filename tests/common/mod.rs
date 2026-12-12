@@ -12,13 +12,14 @@ use std::sync::Mutex;
 /// test gets its answers from another test's proxy. Test binaries run one
 /// after another, so a set per binary is enough.
 pub fn unique_port() -> u16 {
-    loop {
+    for _ in 0..1024 {
         let port = portpicker::pick_unused_port().expect("no free port");
         let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
         if given.get_or_insert_with(HashSet::new).insert(port) {
             return port;
         }
     }
+    panic!("could not allocate a unique test port");
 }
 
 static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
@@ -29,11 +30,11 @@ static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
 /// test counting from there on its own.
 #[allow(dead_code)]
 pub fn unique_band(width: u16) -> u16 {
-    let mut start = 15000 + (std::process::id() % 1000) as u16 * 4;
-    loop {
-        if start + width >= 20000 {
-            start = 15000;
-        }
+    assert!((1..=5000).contains(&width));
+    let candidates = 5000 - width + 1;
+    let offset = (std::process::id() % 1000) as u16 * 4;
+    for i in 0..candidates {
+        let start = 15000 + (offset + i) % candidates;
         let band = start..start + width;
         let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
         let given = given.get_or_insert_with(HashSet::new);
@@ -44,6 +45,13 @@ pub fn unique_band(width: u16) -> u16 {
             given.extend(band);
             return start;
         }
-        start += width;
     }
+    panic!("no available range of {width} test ports in 15000..20000");
 }
+
+#[cfg(feature = "scripting")]
+#[allow(dead_code)]
+pub const NO_LUA: Option<soli_proxy::LuaEngine> = None;
+#[cfg(not(feature = "scripting"))]
+#[allow(dead_code)]
+pub const NO_LUA: () = ();

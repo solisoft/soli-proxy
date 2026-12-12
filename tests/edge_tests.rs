@@ -8,7 +8,7 @@ mod common;
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::config::LoggingConfig;
 use soli_proxy::{
-    build_rate_limiter, new_challenge_store, new_metrics, ConfigManager, LuaEngine, ProxyServer,
+    build_rate_limiter, new_challenge_store, new_metrics, ConfigManager, ProxyServer,
     ShutdownCoordinator,
 };
 use std::sync::Arc;
@@ -122,12 +122,13 @@ async fn start_proxy(conf: &str, server_extra: &str, scripts: &[(&str, &str)]) -
     .unwrap();
 
     let manager = Arc::new(ConfigManager::new(conf_path.to_str().unwrap()).unwrap());
+    #[cfg(feature = "scripting")]
     let engine = if scripts.is_empty() {
         None
     } else {
         let names: Vec<String> = scripts.iter().map(|(n, _)| n.to_string()).collect();
         Some(
-            LuaEngine::with_route_scripts(
+            soli_proxy::LuaEngine::with_route_scripts(
                 &scripts_dir,
                 1,
                 Duration::from_millis(100),
@@ -151,7 +152,10 @@ async fn start_proxy(conf: &str, server_extra: &str, scripts: &[(&str, &str)]) -
         shutdown.clone(),
         new_metrics(),
         new_challenge_store(),
+        #[cfg(feature = "scripting")]
         engine,
+        #[cfg(not(feature = "scripting"))]
+        (),
         Arc::new(CircuitBreaker::new(cb_config)),
         None,
         rate_limiter,
@@ -334,6 +338,7 @@ async fn request_ids_can_be_turned_off() {
 }
 
 /// Lua sees the decided client and the request ID.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn lua_sees_client_ip_and_request_id() {
     let (backend, mut seen) = spawn_backend().await;

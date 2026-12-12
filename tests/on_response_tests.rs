@@ -9,7 +9,7 @@ use soli_proxy::app::{AppManager, PortManager};
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::config::Target;
 use soli_proxy::{
-    new_challenge_store, new_metrics, ConfigManager, LuaEngine, ProxyServer, ShutdownCoordinator,
+    new_challenge_store, new_metrics, ConfigManager, ProxyServer, ShutdownCoordinator,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -100,8 +100,10 @@ async fn start_proxy(
     )
     .unwrap();
     let manager = Arc::new(ConfigManager::new(conf_path.to_str().unwrap()).unwrap());
+    #[cfg(feature = "scripting")]
     let names = |s: &[(&str, &str)]| s.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>();
-    let engine = LuaEngine::with_route_scripts(
+    #[cfg(feature = "scripting")]
+    let engine = soli_proxy::LuaEngine::with_route_scripts(
         &scripts_dir,
         1,
         Duration::from_millis(200),
@@ -119,7 +121,10 @@ async fn start_proxy(
         shutdown.clone(),
         new_metrics(),
         new_challenge_store(),
+        #[cfg(feature = "scripting")]
         Some(engine),
+        #[cfg(not(feature = "scripting"))]
+        (),
         Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
         Some(apps.clone()),
         None,
@@ -170,6 +175,7 @@ async fn get(proxy: &Proxy, host: &str, path: &str) -> reqwest::Response {
         .unwrap()
 }
 
+#[cfg(feature = "scripting")]
 const TAG_AND_SCRUB: &str = r#"
 function on_response(req, resp)
     resp:set_header("X-Seen-Path", req.path)
@@ -180,6 +186,7 @@ end
 
 /// A global `on_response` sees the request and the backend's status, sets
 /// headers and removes one; the backend's body streams through unchanged.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn a_global_on_response_sets_and_removes_headers() {
     let backend = spawn_backend("one").await;
@@ -201,6 +208,7 @@ async fn a_global_on_response_sets_and_removes_headers() {
 
 /// A route's `on_response` replaces the body (with a matching
 /// Content-Length) and the status; an out-of-range status is ignored.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn a_route_on_response_replaces_body_and_status() {
     let backend = spawn_backend("one").await;
@@ -253,6 +261,7 @@ async fn a_route_on_response_replaces_body_and_status() {
 
 /// With a global and a route hook, both run and their changes merge: the
 /// route's runs last, so its body wins; headers from both are kept.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn global_and_route_hooks_merge_with_the_route_last() {
     let backend = spawn_backend("one").await;
@@ -286,6 +295,7 @@ async fn global_and_route_hooks_merge_with_the_route_last() {
 }
 
 /// A hook that only looks — or fails — changes nothing.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn a_hook_that_asks_for_nothing_or_fails_leaves_the_response_alone() {
     let backend = spawn_backend("one").await;
@@ -318,6 +328,7 @@ async fn a_hook_that_asks_for_nothing_or_fails_leaves_the_response_alone() {
 
 /// Cluster-pushed domains have no route scripts, but the global
 /// `on_response` runs for them as for any route.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn a_global_on_response_applies_to_a_pushed_domain() {
     let backend = spawn_backend("pushed").await;

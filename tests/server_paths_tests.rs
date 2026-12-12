@@ -14,7 +14,7 @@ use soli_proxy::auth::{hash_password, BasicAuth};
 use soli_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use soli_proxy::config::Target;
 use soli_proxy::{
-    new_challenge_store, new_metrics, ConfigManager, LuaEngine, ProxyServer, ShutdownCoordinator,
+    new_challenge_store, new_metrics, ConfigManager, ProxyServer, ShutdownCoordinator,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -225,12 +225,13 @@ async fn start_proxy(
     )
     .unwrap();
     let manager = Arc::new(ConfigManager::new(conf_path.to_str().unwrap()).unwrap());
+    #[cfg(feature = "scripting")]
     let engine = if global.is_empty() && route.is_empty() {
         None
     } else {
         let names = |s: &[(&str, &str)]| s.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>();
         Some(
-            LuaEngine::with_route_scripts(
+            soli_proxy::LuaEngine::with_route_scripts(
                 &scripts_dir,
                 1,
                 Duration::from_millis(200),
@@ -256,7 +257,10 @@ async fn start_proxy(
         shutdown.clone(),
         new_metrics(),
         new_challenge_store(),
+        #[cfg(feature = "scripting")]
         engine,
+        #[cfg(not(feature = "scripting"))]
+        (),
         Arc::new(CircuitBreaker::new(cb_config)),
         Some(apps.clone()),
         None,
@@ -471,6 +475,10 @@ async fn force_https_redirects_ip_hosts_and_path_rule_domains() {
         "https://site.test/elsewhere?a=b"
     );
 
+    let resp = raw(proxy.port, &get_req("[::1]:8443", "/x")).await;
+    assert_eq!(status(&resp), 308);
+    assert_eq!(header(&resp, "location").unwrap(), "https://[::1]:8443/x");
+
     let host = format!("127.0.0.1:{}", proxy.port);
     let resp = raw(proxy.port, &get_req(&host, "/x")).await;
     assert_eq!(status(&resp), 308);
@@ -484,6 +492,7 @@ async fn force_https_redirects_ip_hosts_and_path_rule_domains() {
 
 /// A global `on_request` can deny with its own status and body; the
 /// backend is never asked.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn a_global_on_request_denies_before_routing() {
     let (backend, mut seen) =
@@ -515,6 +524,7 @@ async fn a_global_on_request_denies_before_routing() {
 
 /// A global `on_request` that rewrites `req.path` sends the backend the new
 /// path, with the original query string kept.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn a_global_on_request_rewrites_the_path_and_keeps_the_query() {
     let backend = spawn_echo_backend().await;
@@ -540,6 +550,7 @@ async fn a_global_on_request_rewrites_the_path_and_keeps_the_query() {
 
 /// Global and route `on_request_end` hooks run after each response: what
 /// they record is visible to the next request.
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn on_request_end_hooks_run_after_each_response() {
     let backend = spawn_echo_backend().await;

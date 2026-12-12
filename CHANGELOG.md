@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.13.13](https://github.com/solisoft/soli-proxy/compare/v1.13.12...v1.13.13) (2026-12-12)
+
+### Bug Fixes
+
+* **IPv6 hosts.** Routing, WebSockets, Lua hooks and response rules now keep the full
+  bracketed address when stripping a port. HTTPS redirects also accept IPv6 literals and
+  preserve explicit ports.
+* **Compression.** The proxy now honours `Cache-Control: no-transform` on requests and skips
+  205 responses. It also skips compression when the backend sends a digest header or
+  announces a digest trailer. If an unannounced digest arrives after compression starts,
+  the proxy drops that digest and forwards the remaining trailers.
+* **Dependencies.** Updated `serde`, `serde_core` and `serde_derive` to 1.0.230 after
+  their 1.0.229 releases were yanked from crates.io.
+
+### Tests
+
+* The integration suite now runs with `--no-default-features`, skipping only tests that
+  require Lua. Test port allocation now fails explicitly when it runs out of candidates.
+
 ## [1.13.12](https://github.com/solisoft/soli-proxy/compare/v1.13.11...v1.13.12) (2026-12-11)
 
 ### Features
@@ -23,8 +42,19 @@
 
 ## [1.13.10](https://github.com/solisoft/soli-proxy/compare/v1.13.9...v1.13.10) (2026-12-11)
 
+### Features
+
+* **Apps in development.** With `--dev`, newly discovered apps wait for their first request
+  before starting, even with `idle_timeout = 0`. This keeps background jobs and cron tasks
+  idle until the app is used. `_admin` still starts automatically and running apps are adopted.
+
 ### Bug Fixes
 
+* **App startup.** When a program such as `soli` is missing from the launch `PATH`, the proxy
+  also checks `~/.local/bin` and `~/.cargo/bin` under the app's home directory. This fixes
+  sites returning 421 when systemd starts the proxy with a minimal `PATH`.
+* **Process tracking.** Each app manager now stores `spawned.json` alongside its `ports.lock`,
+  so managers with separate run directories no longer reclaim each other's processes.
 * **routing table: an HTTP/2 request keeps its host.** HTTP/2 names the host in `:authority`, not
   in a `Host` header, and a request forwarded to a pushed target went out as HTTP/1.1 with the
   target's address as Host. When the target was another node's proxy, which routes by Host, it

@@ -1,4 +1,5 @@
 certs
+/certs.*-backup/
 target
 sites/*
 !sites/_admin

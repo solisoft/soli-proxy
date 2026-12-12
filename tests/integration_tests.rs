@@ -1525,7 +1525,7 @@ mod auth_exempt_e2e_tests {
             shutdown.clone(),
             new_metrics(),
             new_challenge_store(),
-            None,
+            crate::common::NO_LUA,
             Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
             None,
             None,

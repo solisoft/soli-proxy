@@ -163,7 +163,7 @@ async fn start_proxy(conf: &str, toml_extra: &str, sites: Option<&std::path::Pat
         shutdown.clone(),
         new_metrics(),
         new_challenge_store(),
-        None,
+        crate::common::NO_LUA,
         breaker.clone(),
         app_manager.clone(),
         rate_limiter.clone(),

@@ -173,7 +173,7 @@ async fn start_proxy(conf: &str, toml_extra: &str) -> Proxy {
         shutdown.clone(),
         new_metrics(),
         new_challenge_store(),
-        None,
+        crate::common::NO_LUA,
         breaker.clone(),
         None,
         None,

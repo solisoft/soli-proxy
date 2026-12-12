@@ -148,7 +148,7 @@ async fn start(opts: Opts<'_>) -> Admin {
             shutdown.clone(),
             new_metrics(),
             opts.challenges.clone().unwrap_or_else(new_challenge_store),
-            None,
+            crate::common::NO_LUA,
             breaker.clone(),
             app_manager.clone(),
             rate_limiter.clone(),

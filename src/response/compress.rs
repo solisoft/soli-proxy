@@ -360,7 +360,11 @@ pub struct Requested {
 impl Requested {
     pub fn capture<B>(req: &hyper::Request<B>, config: &CompressionConfig) -> Self {
         Self {
-            coding: negotiate(req.headers(), config),
+            coding: if header_has_token(req.headers(), header::CACHE_CONTROL, "no-transform") {
+                None
+            } else {
+                negotiate(req.headers(), config)
+            },
             head: req.method() == hyper::Method::HEAD,
         }
     }
@@ -400,18 +404,27 @@ fn already_encoded(headers: &HeaderMap) -> bool {
         })
 }
 
+const DIGEST_FIELDS: [&str; 4] = ["content-digest", "repr-digest", "digest", "content-md5"];
+
 /// Whether `resp` is a candidate for compression at all — independently of
 /// what this client accepts, so that `Vary` is set on every response another
 /// client could get compressed.
 fn eligible(resp: &Response<BoxBody>, config: &CompressionConfig) -> bool {
     let status = resp.status().as_u16();
-    // 1xx carry no body; 204/304 none either; a 206 is a byte range of the
+    // 1xx carry no body; 204/205/304 none either; a 206 is a byte range of the
     // identity representation, which recoding would make meaningless.
-    if status < 200 || matches!(status, 204 | 206 | 304) {
+    if status < 200 || matches!(status, 204..=206 | 304) {
         return false;
     }
     let headers = resp.headers();
     if already_encoded(headers) {
+        return false;
+    }
+    // Keep integrity metadata valid, including digests announced as trailers.
+    if DIGEST_FIELDS
+        .iter()
+        .any(|name| headers.contains_key(*name) || header_has_token(headers, header::TRAILER, name))
+    {
         return false;
     }
     if headers.contains_key(header::CONTENT_RANGE) {
@@ -677,7 +690,11 @@ impl Body for CompressBody {
                     Ok(data) => this.pending = data,
                     Err(frame) => {
                         // Trailers end the body.
-                        if let Ok(trailers) = frame.into_trailers() {
+                        if let Ok(mut trailers) = frame.into_trailers() {
+                            // An unannounced digest covers the original bytes.
+                            for name in DIGEST_FIELDS {
+                                trailers.remove(name);
+                            }
                             this.trailers = Some(trailers);
                             this.inner_done = true;
                         }
@@ -1083,6 +1100,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_no_transform_preserves_the_original_bytes() {
+        let config = enabled();
+        let req = hyper::Request::builder()
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(header::CACHE_CONTROL, "max-age=0")
+            .header(header::CACHE_CONTROL, "private, No-Transform")
+            .body(())
+            .unwrap();
+        let resp = apply(
+            response(Some("text/plain"), PAGE),
+            Requested::capture(&req, &config),
+            &config,
+        );
+        assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(resp.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(body_bytes(resp).await, PAGE);
+    }
+
+    #[tokio::test]
+    async fn compressed_trailers_keep_only_valid_metadata() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("content-digest", "sha-256=:abc=:".parse().unwrap());
+        trailers.insert("x-result", "ok".parse().unwrap());
+        let frames: [Result<Frame<Bytes>, BoxError>; 2] = [
+            Ok(Frame::data(Bytes::from_static(PAGE))),
+            Ok(Frame::trailers(trailers)),
+        ];
+        let stream = futures_util::stream::iter(frames);
+        let mut resp = response(Some("text/plain"), PAGE);
+        *resp.body_mut() = http_body_util::StreamBody::new(stream).boxed();
+        let resp = apply(resp, wants(Coding::Gzip), &enabled());
+        let body = resp.into_body().collect().await.unwrap();
+        let trailers = body.trailers().unwrap();
+        assert!(!trailers.contains_key("content-digest"));
+        assert_eq!(trailers["x-result"], "ok");
+        assert_eq!(decode(Coding::Gzip, &body.to_bytes()), PAGE);
+    }
+
+    #[tokio::test]
     async fn exclusions_leave_the_response_alone() {
         let config = enabled();
         let unchanged = |resp: Response<BoxBody>| {
@@ -1111,8 +1167,17 @@ mod tests {
             "public, no-transform".parse().unwrap(),
         );
         assert!(unchanged(r));
+        for name in DIGEST_FIELDS {
+            let mut r = response(Some("text/plain"), PAGE);
+            r.headers_mut().insert(name, "checksum".parse().unwrap());
+            assert!(unchanged(r));
+            let mut r = response(Some("text/plain"), PAGE);
+            r.headers_mut()
+                .insert(header::TRAILER, name.parse().unwrap());
+            assert!(unchanged(r));
+        }
         // Statuses without a body to compress, and partial content.
-        for status in [101, 204, 206, 304] {
+        for status in [101, 204, 205, 206, 304] {
             let mut r = response(Some("text/plain"), PAGE);
             *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
             assert!(unchanged(r), "{status}");

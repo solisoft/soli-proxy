@@ -1004,6 +1004,14 @@ fn request_match_path<B>(req: &Request<B>) -> Cow<'_, str> {
     canonical_match_path(req.uri().path())
 }
 
+/// Drop the port for routing, keeping IPv6 brackets just like URI::host().
+pub(crate) fn host_without_port(value: &str) -> &str {
+    if value.starts_with('[') {
+        return parse_host_port(value).map_or(value, |(host, _)| host);
+    }
+    value.split_once(':').map_or(value, |(host, _)| host)
+}
+
 /// Parse a `Host` value strictly as `host[:port]`: a DNS name or IPv4 literal
 /// made of `[A-Za-z0-9.-]`, or a bracketed IPv6 literal, then an optional
 /// all-digit port that fits in a `u16`. Returns the host and port as written.
@@ -2583,7 +2591,7 @@ fn build_lua_request<B>(req: &Request<B>) -> LuaRequest {
         .headers()
         .get("host")
         .and_then(|h| h.to_str().ok())
-        .map(|h| h.split(':').next().unwrap_or(h).to_string())
+        .map(|h| host_without_port(h).to_string())
         .or_else(|| req.uri().host().map(|h| h.to_string()))
         .unwrap_or_default();
 
@@ -3269,7 +3277,7 @@ async fn handle_request_inner(
                         .headers()
                         .get("host")
                         .and_then(|h| h.to_str().ok())
-                        .map(|h| h.split(':').next().unwrap_or(h))
+                        .map(host_without_port)
                         .or_else(|| req.uri().host());
                     !(whole_domain
                         && app_manager.as_ref().zip(host).is_some_and(|(am, h)| {
@@ -3497,8 +3505,11 @@ fn validate_proxy_target_url(url: &str) -> bool {
 
 /// Whether `host` (no port) appears as a configured domain rule or is localhost.
 fn is_configured_host(host: &str, config: &crate::config::Config) -> bool {
-    let host = host.split(':').next().unwrap_or(host);
-    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok() {
+    // parse_host_port has already validated bracketed IPv6 literals.
+    if host.starts_with('[')
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+    {
         return true;
     }
     for rule in &config.rules {
@@ -3958,7 +3969,7 @@ async fn handle_websocket_request(
         .headers()
         .get("host")
         .and_then(|h| h.to_str().ok())
-        .map(|h| h.split(':').next().unwrap_or(h).to_string())
+        .map(|h| host_without_port(h).to_string())
         .or_else(|| req.uri().host().map(|h| h.to_string()));
 
     let route = find_matching_rule(&req, &config.rules);
@@ -3999,7 +4010,7 @@ async fn handle_websocket_request(
                 UrlResolution::StripPrefix(_) => &*match_path,
                 _ => req.uri().path(),
             };
-            let Some((mut url, base)) = select_target(
+            let Some((url, base)) = select_target(
                 matched,
                 path,
                 req.uri().query(),
@@ -4014,6 +4025,8 @@ async fn handle_websocket_request(
             // route on_request (deny / header rewrite), global and route
             // on_route (deny / target override) — before anything is
             // tunnelled.
+            #[cfg(feature = "scripting")]
+            let mut url = url;
             #[allow(unused_mut)]
             let mut overridden = false;
             #[cfg(feature = "scripting")]
@@ -4636,7 +4649,7 @@ async fn handle_regular_request(
         .headers()
         .get("host")
         .and_then(|h| h.to_str().ok())
-        .map(|h| h.split(':').next().unwrap_or(h).to_string())
+        .map(|h| host_without_port(h).to_string())
         .or_else(|| req.uri().host().map(|h| h.to_string()));
     tracing::debug!(
         "handle_regular_request: uri.host={:?}, selected.host={:?}, rules.len={}",
@@ -5164,7 +5177,7 @@ async fn handle_regular_request(
                 .headers()
                 .get("host")
                 .and_then(|h| h.to_str().ok())
-                .map(|h| h.split(':').next().unwrap_or(h).to_string())
+                .map(|h| host_without_port(h).to_string())
                 .or_else(|| req.uri().host().map(|h| h.to_string()));
             let app_manager_available = app_manager.is_some();
 
@@ -5735,7 +5748,7 @@ fn find_matching_rule<'a, B>(
         .headers()
         .get("host")
         .and_then(|h| h.to_str().ok())
-        .map(|h| h.split(':').next().unwrap_or(h).to_string())
+        .map(|h| host_without_port(h).to_string())
         .or_else(|| req.uri().host().map(|h| h.to_string()))?;
 
     // Rules match the canonical form of the path (`canonical_match_path`):
@@ -6927,6 +6940,9 @@ mod tests {
 
     #[test]
     fn host_port_parser_is_strict() {
+        assert_eq!(host_without_port("[::1]:443"), "[::1]");
+        assert_eq!(host_without_port("[::1]"), "[::1]");
+        assert_eq!(host_without_port("example.com:8080"), "example.com");
         assert_eq!(parse_host_port("example.com"), Some(("example.com", None)));
         assert_eq!(
             parse_host_port("example.com:8443"),

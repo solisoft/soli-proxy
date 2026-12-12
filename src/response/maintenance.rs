@@ -500,7 +500,7 @@ pub fn check<B>(
         .and_then(|h| h.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("");
-    let host = host_value.split(':').next().unwrap_or(host_value);
+    let host = crate::server::host_without_port(host_value);
     // The app that serves this request, not merely one claiming the host: a
     // tenant's derived claim on an apex the operator's rule (or a cluster
     // push) serves must not put that apex into maintenance with its flag.

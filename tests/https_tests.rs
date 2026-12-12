@@ -125,7 +125,7 @@ async fn start(conf: &str, tls_extra: &str, toml_extra: &str, with_apps: bool) -
         https_addr,
         new_metrics(),
         new_challenge_store(),
-        None,
+        crate::common::NO_LUA,
         Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
         apps.clone(),
         None,

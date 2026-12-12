@@ -46,11 +46,58 @@
                     </p>
                 </div>
 
+                <!-- 1.13.13 -->
+                <div class="mb-10 reveal-on-scroll">
+                    <div class="flex items-center gap-3 mb-5 flex-wrap">
+                        <h2 class="text-2xl font-bold text-white font-mono">v1.13.13</h2>
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
+                        <span class="text-sm text-gray-500">2026-12-12</span>
+                    </div>
+
+                    <div class="space-y-4">
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">IPv6 addresses stay intact</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                Routing, WebSockets, Lua hooks and response rules keep the full bracketed IPv6 address when removing a port. HTTPS redirects preserve the address and any explicit port, as in <code>https://[::1]:8443/</code>.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">Compression respects client preferences and response digests</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                The proxy skips compression when a request includes <code>Cache-Control: no-transform</code>, when the response status is 205, or when the backend sends a digest header or announces a digest trailer. If an unannounced digest arrives after compression starts, the proxy drops that digest and keeps the remaining trailers.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">test</span>
+                                <h3 class="text-base font-semibold text-white">Integration tests without Lua</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                The suite now runs with <code>--no-default-features</code>. Tests that cannot find a free port range report the problem instead of waiting indefinitely.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">Serde 1.0.230</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                The lockfile now uses <code>serde</code>, <code>serde_core</code> and <code>serde_derive</code> 1.0.230 after their 1.0.229 releases were yanked from crates.io.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- 1.13.12 -->
                 <div class="mb-10 reveal-on-scroll">
                     <div class="flex items-center gap-3 mb-5 flex-wrap">
                         <h2 class="text-2xl font-bold text-white font-mono">v1.13.12</h2>
-                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">latest</span>
                         <span class="text-sm text-gray-500">2026-12-11</span>
                     </div>
 
@@ -95,6 +142,24 @@
                     </div>
 
                     <div class="space-y-4">
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">feat</span>
+                                <h3 class="text-base font-semibold text-white">Apps start on demand in development</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                With <code>--dev</code>, apps wait for their first request even when <code>idle_timeout = 0</code>. This keeps background jobs idle until the app is used. The proxy still starts <code>_admin</code> and adopts running apps.
+                            </p>
+                        </div>
+                        <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
+                            <div class="flex items-center gap-3 mb-2 flex-wrap">
+                                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>
+                                <h3 class="text-base font-semibold text-white">App startup and process tracking</h3>
+                            </div>
+                            <p class="text-gray-400 leading-relaxed">
+                                When systemd provides a minimal <code>PATH</code>, the proxy also looks for programs such as <code>soli</code> in <code>~/.local/bin</code> and <code>~/.cargo/bin</code> under the app&rsquo;s home directory. Each app manager keeps <code>spawned.json</code> alongside its own <code>ports.lock</code> to avoid reclaiming another manager&rsquo;s processes.
+                            </p>
+                        </div>
                         <div class="rounded-xl border border-white/5 bg-white/[0.02] p-5">
                             <div class="flex items-center gap-3 mb-2 flex-wrap">
                                 <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">fix</span>

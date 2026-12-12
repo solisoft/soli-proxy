@@ -459,7 +459,7 @@ pub(crate) fn app_pages(
     host_header: &str,
     rule: crate::app::StaticRoute,
 ) -> Option<Arc<ErrorPages>> {
-    let host = host_header.split(':').next().unwrap_or(host_header);
+    let host = crate::server::host_without_port(host_header);
     apps.serving_route(host, rule)?.error_pages.clone()
 }
 
