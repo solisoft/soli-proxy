@@ -1055,7 +1055,7 @@ The proxy's own errors — 502 for a backend it cannot reach, 503 when every tar
 open, 504 on a timeout, 421 for a host it does not serve, 401, 413, 429… — are short plain-text
 bodies. A browser (any client whose `Accept` lists `text/html`) gets a page from `dir` instead:
 `502.html` for that status, else `5xx.html` / `4xx.html`, else `default.html`; with no page, the
-plain text. Clients that do not ask for HTML — APIs, `curl` — keep the plain text. The status
+proxy uses the waiting page below for unavailable sites and plain text for other errors. Clients that do not ask for HTML — APIs, `curl` — keep the plain text. The status
 and the other headers (`Retry-After`, `WWW-Authenticate`…) are kept.
 
 Only errors the proxy generated are replaced: a backend's own 404 page, a forward-auth service's
@@ -1073,6 +1073,32 @@ its hosts. They are read at discovery — when the site appears or its `app.info
 directory and the pages must not be symlinks: the directory is opened without following one and
 the pages are read through that open descriptor, so a tenant cannot swap in a link to a file of
 the operator's and get it served back as an error page.
+
+### Waiting page
+
+When a backend cannot be reached (502), times out (504), or all its circuits are open
+(503), the proxy shows a waiting page for GET requests accepting HTML. This also covers
+a known app without a running instance (421). Unknown hosts, maintenance mode, upstream
+responses and form submissions keep their usual handling.
+
+Drop a self-contained HTML file into `<site>/public/waiting.html` and touch the site's
+`app.infos` to trigger rediscovery. Inline styles and images work while the app is down.
+The same escaped variables as other error pages are available.
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>{{host}}</title>
+<h1>We’re reconnecting to {{host}}</h1>
+<p>Trying again in 10 seconds. <a href="">Retry now</a></p>
+```
+
+The proxy checks the app first, then the global `[error_pages] dir`. Within each, an
+exact status page wins, followed by `waiting.html`, the status class and `default.html`.
+The app's `error_pages/waiting.html` takes precedence over `public/waiting.html`.
+The built-in fallback follows the browser's language or `[maintenance] language`.
+Only waiting pages receive a `Refresh: 10` header. The browser retries the same URL
+and the original HTTP status is preserved.
 
 ### Maintenance mode
 
@@ -1376,6 +1402,9 @@ is stopped and started again at once, as before. Apps that never sleep — `idle
 `[apps] idle_timeout = 0` for the whole fleet, and `_admin` — are started at once too, since they
 may have cron jobs or workers to run. A site added while the proxy runs is started at once, as
 before.
+
+With `--dev`, all apps except `_admin` wait for their first request, including sites added
+later and apps with `idle_timeout = 0`. Already running apps can still be adopted.
 
 Apps survive because nothing ties them to the proxy: native apps run in their own session
 (`setsid`), with no parent-death signal, stdin on `/dev/null` and stdout/stderr written straight

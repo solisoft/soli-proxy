@@ -398,6 +398,48 @@ fn error_pages_dir() -> TempDir {
 }
 
 #[tokio::test]
+async fn waiting_page_for_unreachable_backend_and_inactive_apps() {
+    let sites = tempfile::tempdir().unwrap();
+    for host in ["shop.test", "blog.test"] {
+        let site = sites.path().join(host);
+        std::fs::create_dir_all(site.join("public")).unwrap();
+        std::fs::write(
+            site.join("app.infos"),
+            format!("name = \"{host}\"\ndomain = \"{host}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(site.join("public/waiting.html"), "public {{host}}").unwrap();
+    }
+    std::fs::create_dir(sites.path().join("shop.test/error_pages")).unwrap();
+    std::fs::write(
+        sites.path().join("shop.test/error_pages/waiting.html"),
+        "shop {{status}}",
+    )
+    .unwrap();
+    let dead = crate::common::unique_port();
+    let proxy = start_proxy(
+        &format!("dead.test -> http://127.0.0.1:{dead}\n"),
+        "",
+        Some(sites.path()),
+    )
+    .await;
+    let browser = [("Accept", "text/html"), ("Accept-Language", "fr-FR")];
+    let resp = get(&proxy, "dead.test", "/", &browser).await;
+    assert_eq!(resp.status(), 502);
+    assert_eq!(header(&resp, "refresh"), Some("10"));
+    assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+    assert!(resp.text().await.unwrap().contains("Réessayer maintenant"));
+    for (host, expected) in [("shop.test", "shop 421"), ("blog.test", "public blog.test")] {
+        let resp = get(&proxy, host, "/", &browser).await;
+        assert_eq!(resp.status(), 421);
+        assert_eq!(header(&resp, "refresh"), Some("10"));
+        assert_eq!(resp.text().await.unwrap(), expected);
+    }
+    let resp = get(&proxy, "unknown.test", "/", &browser).await;
+    assert_eq!(header(&resp, "refresh"), None);
+}
+
+#[tokio::test]
 async fn proxy_errors_get_the_custom_page_backend_errors_keep_theirs() {
     let backend = spawn_backend().await;
     let dead = crate::common::unique_port();

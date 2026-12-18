@@ -11,6 +11,7 @@
 //!   5xx.html        any other 5xx
 //!   4xx.html        any other 4xx
 //!   default.html    anything else
+//!   waiting.html    unavailable site (built-in fallback for HTML GETs)
 //!   maintenance.html  the maintenance-mode page (see `maintenance`)
 //! ```
 //!
@@ -89,6 +90,7 @@ pub struct ErrorPages {
     server_errors: Option<String>,
     default: Option<String>,
     maintenance: Option<String>,
+    waiting: Option<String>,
 }
 
 impl std::fmt::Debug for ErrorPages {
@@ -100,6 +102,7 @@ impl std::fmt::Debug for ErrorPages {
             .field("4xx", &self.client_errors.is_some())
             .field("5xx", &self.server_errors.is_some())
             .field("default", &self.default.is_some())
+            .field("waiting", &self.waiting.is_some())
             .field("maintenance", &self.maintenance.is_some())
             .finish()
     }
@@ -112,6 +115,7 @@ enum Slot {
     ServerErrors,
     Default,
     Maintenance,
+    Waiting,
 }
 
 fn slot_for(file_name: &str) -> Option<Slot> {
@@ -120,6 +124,7 @@ fn slot_for(file_name: &str) -> Option<Slot> {
         "4xx" => Slot::ClientErrors,
         "5xx" => Slot::ServerErrors,
         "default" => Slot::Default,
+        "waiting" => Slot::Waiting,
         "maintenance" => Slot::Maintenance,
         _ if stem.len() == 3 && stem.bytes().all(|b| b.is_ascii_digit()) => {
             let status: u16 = stem.parse().ok()?;
@@ -156,6 +161,7 @@ impl ErrorPages {
                 Slot::ClientErrors => pages.client_errors = Some(content),
                 Slot::ServerErrors => pages.server_errors = Some(content),
                 Slot::Default => pages.default = Some(content),
+                Slot::Waiting => pages.waiting = Some(content),
                 Slot::Maintenance => pages.maintenance = Some(content),
             }
         }
@@ -173,24 +179,39 @@ impl ErrorPages {
     /// through `read_tenant_file` (regular files only, non-blocking open,
     /// 64 KiB), and an app's pages together are capped at 256 KiB.
     pub fn load_for_site(site: &Path, follow_symlinks: bool) -> anyhow::Result<Option<Self>> {
-        let mut pages = Self::load_site_dir(site, follow_symlinks)?;
+        let mut total = 0;
+        let mut pages = Self::load_site_dir(site, follow_symlinks, &mut total)?;
+        let mut public = |name| {
+            capped(
+                &mut total,
+                read_site_file(site, "public", name, follow_symlinks)?,
+            )
+        };
         // The page an app ships with its code, when `error_pages/` has none.
         if pages.as_ref().is_none_or(|p| p.maintenance.is_none()) {
-            if let Some(page) = read_site_file(site, "public", "maintenance.html", follow_symlinks)?
-            {
+            if let Some(page) = public("maintenance.html")? {
                 pages.get_or_insert_with(Self::default).maintenance = Some(page);
+            }
+        }
+        if pages.as_ref().is_none_or(|p| p.waiting.is_none()) {
+            if let Some(page) = public("waiting.html")? {
+                pages.get_or_insert_with(Self::default).waiting = Some(page);
             }
         }
         Ok(pages)
     }
 
-    fn load_site_dir(site: &Path, follow_symlinks: bool) -> anyhow::Result<Option<Self>> {
+    fn load_site_dir(
+        site: &Path,
+        follow_symlinks: bool,
+        total: &mut usize,
+    ) -> anyhow::Result<Option<Self>> {
         let dir = site.join("error_pages");
         if follow_symlinks {
             if !dir.is_dir() {
                 return Ok(None);
             }
-            return Self::load_capped(&dir).map(Some);
+            return Self::load_capped(&dir, true, total).map(Some);
         }
         let handle = match open_dir_nofollow(&dir) {
             Ok(Some(handle)) => handle,
@@ -198,25 +219,14 @@ impl ErrorPages {
             Err(e) => anyhow::bail!("{}: {}", dir.display(), e),
         };
         let via_fd = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw()));
-        Self::load_capped_nofollow(&via_fd).map(Some)
+        Self::load_capped(&via_fd, false, total).map(Some)
     }
 
-    fn load_capped(dir: &Path) -> anyhow::Result<Self> {
-        let mut total = 0usize;
+    fn load_capped(dir: &Path, follow_symlinks: bool, total: &mut usize) -> anyhow::Result<Self> {
         Self::load(dir, &mut |name| {
             capped(
-                &mut total,
-                crate::app::read_tenant_file(&dir.join(name), true)?,
-            )
-        })
-    }
-
-    fn load_capped_nofollow(dir: &Path) -> anyhow::Result<Self> {
-        let mut total = 0usize;
-        Self::load(dir, &mut |name| {
-            capped(
-                &mut total,
-                crate::app::read_tenant_file(&dir.join(name), false)?,
+                total,
+                crate::app::read_tenant_file(&dir.join(name), follow_symlinks)?,
             )
         })
     }
@@ -227,6 +237,7 @@ impl ErrorPages {
             && self.server_errors.is_none()
             && self.default.is_none()
             && self.maintenance.is_none()
+            && self.waiting.is_none()
     }
 
     /// The page for `status`: its own, then its class's, then the default.
@@ -397,10 +408,14 @@ fn header_str(v: Option<&HeaderValue>) -> &str {
     }
 }
 
-/// What a page needs from the request, captured before the request is
-/// consumed. Only built when there are pages to serve and the client takes
-/// HTML; every other request carries a `None` and pays nothing more.
+/// Distinguish open circuits and apps without a live slot from unrelated
+/// 503s (authentication) and 421s (unknown host).
+#[derive(Clone, Copy)]
+pub(crate) struct Unavailable;
+
 pub struct ErrorCtx {
+    get: bool,
+    language: Option<HeaderValue>,
     host: Option<HeaderValue>,
     request_id: Option<HeaderValue>,
     /// Set when some app has pages: looked up by host, on the error path only.
@@ -417,7 +432,9 @@ pub fn capture<B>(
     apps: Option<&Arc<crate::app::AppManager>>,
 ) -> Option<ErrorCtx> {
     let apps = apps.filter(|m| m.any_error_pages()).cloned();
-    if (config.error_pages.pages.is_none() && apps.is_none()) || !super::accepts_html(req.headers())
+    let get = req.method() == hyper::Method::GET;
+    if (!get && config.error_pages.pages.is_none() && apps.is_none())
+        || !super::accepts_html(req.headers())
     {
         return None;
     }
@@ -432,6 +449,8 @@ pub fn capture<B>(
         None => crate::app::StaticRoute::None,
     };
     Some(ErrorCtx {
+        get,
+        language: req.headers().get(header::ACCEPT_LANGUAGE).cloned(),
         host,
         // The ID the door stamped, under whatever `request_id_header` names
         // (it used to be read from `X-Request-Id` whatever the setting).
@@ -490,18 +509,34 @@ pub fn apply(
         .apps
         .as_deref()
         .and_then(|m| app_pages(m, host, ctx.rule));
-    let template = app_pages
-        .as_deref()
-        .and_then(|p| p.for_status(status.as_u16()))
-        .or_else(|| {
-            config
-                .error_pages
-                .pages
-                .as_deref()
-                .and_then(|p| p.for_status(status.as_u16()))
+    // Refresh only safe navigations, never a form submission or an
+    // intercepted backend error. Existing status pages remain authoritative.
+    let unavailable = ctx.get
+        && super::tag(&resp).is_none()
+        && (matches!(status.as_u16(), 502 | 504)
+            || resp.extensions().get::<Unavailable>().is_some());
+    let custom = [app_pages.as_deref(), config.error_pages.pages.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|pages| {
+            if unavailable && !pages.by_status.contains_key(&status.as_u16()) {
+                if let Some(page) = pages.waiting.as_deref() {
+                    return Some((page, true));
+                }
+            }
+            pages.for_status(status.as_u16()).map(|page| (page, false))
         });
-    let Some(template) = template else {
-        return Ok(resp);
+    let builtin;
+    let (template, refresh) = match custom {
+        Some(page) => page,
+        None if unavailable => {
+            builtin = waiting_page(super::maintenance::preferred_language(
+                ctx.language.as_ref(),
+                &config.maintenance.language,
+            ));
+            (builtin.as_str(), true)
+        }
+        None => return Ok(resp),
     };
     let id_header = config.server.edge.request_id_header.0.as_ref();
     let request_id = header_str(
@@ -520,7 +555,36 @@ pub fn apply(
             ..PageVars::default()
         },
     );
-    Ok(html_response(resp, html))
+    let mut response = html_response(resp, html);
+    if refresh {
+        response
+            .headers_mut()
+            .insert("refresh", HeaderValue::from_static("10"));
+    }
+    Ok(response)
+}
+
+fn waiting_page(language: super::maintenance::Lang) -> String {
+    use super::maintenance::Lang;
+    let (lang, title, detail, retry) = match language {
+        Lang::Fr => (
+            "fr",
+            "Le site ne répond pas encore",
+            "Nouvelle tentative automatique dans 10 secondes.",
+            "Réessayer maintenant",
+        ),
+        Lang::En => (
+            "en",
+            "The site isn’t responding yet",
+            "We’ll try again automatically in 10 seconds.",
+            "Try again now",
+        ),
+    };
+    include_str!("waiting.html")
+        .replace("@lang@", lang)
+        .replace("@title@", title)
+        .replace("@detail@", detail)
+        .replace("@retry@", retry)
 }
 
 /// `resp` with `html` as its body: its status and its other headers
@@ -731,9 +795,15 @@ mod tests {
         let site = tempfile::tempdir().unwrap();
         let dir = site.path().join("error_pages");
         std::fs::create_dir(&dir).unwrap();
-        for status in 500..505 {
+        for status in 500..504 {
             write(&dir, &format!("{status}.html"), &"x".repeat(60 * 1024));
         }
+        std::fs::create_dir(site.path().join("public")).unwrap();
+        write(
+            &site.path().join("public"),
+            "waiting.html",
+            &"x".repeat(20 * 1024),
+        );
         assert!(ErrorPages::load_for_site(site.path(), false).is_err());
     }
 
@@ -777,6 +847,33 @@ mod tests {
                 .to_vec(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn waiting_only_refreshes_unavailable_html_gets() {
+        let config = crate::response::test_config();
+        let mut html = request("text/html");
+        for status in [502, 504, 503, 421] {
+            let mut resp = error(status);
+            if matches!(status, 503 | 421) {
+                resp.extensions_mut().insert(Unavailable);
+            }
+            let resp = apply(Ok(resp), capture(&html, &config, None), &config).unwrap();
+            assert_eq!(resp.status(), status);
+            assert_eq!(resp.headers()["refresh"], "10");
+            assert_eq!(resp.headers()["retry-after"], "1");
+            assert!(body(resp).await.contains("Try again now"));
+        }
+        for status in [421, 503] {
+            let resp = apply(Ok(error(status)), capture(&html, &config, None), &config).unwrap();
+            assert!(!resp.headers().contains_key("refresh"));
+        }
+        let mut upstream = error(502);
+        super::super::mark_upstream(&mut upstream, None);
+        let resp = apply(Ok(upstream), capture(&html, &config, None), &config).unwrap();
+        assert_eq!(body(resp).await, "Bad Gateway");
+        *html.method_mut() = hyper::Method::POST;
+        assert!(capture(&html, &config, None).is_none());
     }
 
     #[tokio::test]

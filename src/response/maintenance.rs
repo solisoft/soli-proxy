@@ -656,7 +656,7 @@ fn serve_asset(site: &Path, file: &str, follow_symlinks: bool) -> Option<Respons
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
+pub(super) enum Lang {
     Fr,
     En,
 }
@@ -665,16 +665,16 @@ enum Lang {
 /// the one of French and English the browser ranks higher (English when it
 /// names neither).
 fn language<B>(req: &Request<B>, setting: &str) -> Lang {
+    preferred_language(req.headers().get(header::ACCEPT_LANGUAGE), setting)
+}
+
+pub(super) fn preferred_language(header: Option<&HeaderValue>, setting: &str) -> Lang {
     match setting {
         "fr" => return Lang::Fr,
         "en" => return Lang::En,
         _ => {}
     }
-    let header = req
-        .headers()
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let header = header.and_then(|v| v.to_str().ok()).unwrap_or("");
     let (mut fr, mut en) = (0.0_f64, 0.0_f64);
     for (pos, item) in header.split(',').enumerate() {
         let mut parts = item.split(';');

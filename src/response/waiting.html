@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="@lang@">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@title@ · {{host}}</title>
+<style>
+:root{color-scheme:light dark;--paper:#f5f8f6;--ink:#143b36;--muted:#496661;--accent:#106b5b;--button:white;--mist:#dceee6}
+@media(prefers-color-scheme:dark){:root{--paper:#0e1c1c;--ink:#e6faf1;--muted:#aec9c2;--accent:#8be4c6;--button:#103d35;--mist:#193733}}
+body{margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 30%,var(--mist),transparent 65%),var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{text-align:center;padding:2rem 1.25rem;overflow-wrap:anywhere;min-width:0}
+svg{width:12rem;max-width:100%;color:var(--accent)}
+small{display:block;color:var(--accent);font-weight:600;letter-spacing:.03em}
+h1{font-size:clamp(1.75rem,5vw,2.65rem);letter-spacing:-.04em;line-height:1.13;text-wrap:balance;margin:.65rem 0}
+p{color:var(--muted);margin:0 0 1.75rem;text-wrap:pretty}
+a{display:inline-block;background:var(--accent);color:var(--button);font-weight:600;border-radius:2rem;padding:.8rem 1.4rem;text-decoration:none}
+a:hover{text-decoration:underline}
+a:focus-visible{outline:3px solid var(--ink);outline-offset:4px}
+@media(prefers-reduced-motion:no-preference){a:active{scale:.96}}
+</style>
+<main>
+<svg viewBox="0 0 200 112" fill="none" aria-hidden="true">
+  <circle cx="100" cy="58" r="32" fill="#f3b657"/>
+  <path d="M22 76Q62 34 106 76T178 70V88H22Z" fill="var(--mist)"/>
+  <g stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+    <path d="M22 76Q62 34 106 76M88 64Q134 30 178 70M16 82H184M51 92H90M110 92H150M85 102H115"/>
+    <path d="M100 8v8M63 20l6 7M137 20l-6 7M42 43l9 2M158 43l-9 2"/>
+  </g>
+</svg>
+<small>{{host}}</small>
+<h1>@title@</h1>
+<p>@detail@</p>
+<a href="">@retry@</a>
+</main>
+</html>

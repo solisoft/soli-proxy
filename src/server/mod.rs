@@ -4716,6 +4716,7 @@ async fn handle_regular_request(
                         return Ok((
                             Response::builder()
                                 .status(503)
+                                .extension(crate::response::error_pages::Unavailable)
                                 .body(body)
                                 .expect("Failed to build response"),
                             String::new(),
@@ -5181,7 +5182,7 @@ async fn handle_regular_request(
                 .or_else(|| req.uri().host().map(|h| h.to_string()));
             let app_manager_available = app_manager.is_some();
 
-            if let (Some(ref manager), Some(ref h)) = (app_manager, host) {
+            if let (Some(manager), Some(h)) = (&app_manager, &host) {
                 // The circuit breaker is keyed by the target's URL as written,
                 // which is what `base_url` below records failures under.
                 let available = |url: &str| circuit_breaker.is_available(url);
@@ -5449,11 +5450,20 @@ async fn handle_regular_request(
 
             let _ = lua_engine;
             tracing::warn!("Returning 421 Misdirected Request - no route found for host, app_manager available: {}", app_manager_available);
-            let body = full(Bytes::from("Misdirected Request"));
+            let mut response = Response::builder().status(421);
+            // A known app with no live slot (including a failed wake-up)
+            // shares this status with unknown hosts. Only the former can recover.
+            if let (Some(manager), Some(host)) = (app_manager, host) {
+                if manager
+                    .serving_route(&host, crate::app::StaticRoute::None)
+                    .is_some()
+                {
+                    response = response.extension(crate::response::error_pages::Unavailable);
+                }
+            }
             Ok((
-                Response::builder()
-                    .status(421)
-                    .body(body)
+                response
+                    .body(full(Bytes::from("Misdirected Request")))
                     .expect("Failed to build response"),
                 String::new(),
                 vec![],
