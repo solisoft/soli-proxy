@@ -2766,14 +2766,26 @@ impl AppManager {
         // started again at once. So are apps that never sleep (`idle_timeout
         // = 0`, `_admin`): they may have work of their own. Sites added later
         // are started on discovery, as before.
+        //
+        // Under `--dev` nothing is started on its own, at startup or when a
+        // site appears later: every app but `_admin` (which nothing would
+        // wake) waits for its first request, whatever its `idle_timeout` —
+        // so no app's workers, jobs or crons run on a developer's machine
+        // until that app is actually used. An app found running is still
+        // adopted, never stopped.
         let mut left_asleep: Vec<String> = Vec::new();
-        if auto_start && !self.booted.swap(true, Ordering::SeqCst) && !apps_to_start.is_empty() {
+        let first_discovery = auto_start && !self.booted.swap(true, Ordering::SeqCst);
+        if auto_start && (first_discovery || self.dev_mode) && !apps_to_start.is_empty() {
             let apps = self.apps.lock().await;
             apps_to_start.retain(|name| {
-                let lazy = !was_running.contains(name)
-                    && apps
-                        .get(name)
-                        .is_some_and(|app| self.idle_timeout_for(app) > 0);
+                let lazy = if self.dev_mode {
+                    name != "_admin"
+                } else {
+                    !was_running.contains(name)
+                        && apps
+                            .get(name)
+                            .is_some_and(|app| self.idle_timeout_for(app) > 0)
+                };
                 if lazy {
                     left_asleep.push(name.clone());
                 }
@@ -6802,6 +6814,55 @@ admin = "$2b$12$adminhashadminhashadminhashadminhashadminhashadminhas"
         manager.asleep.lock().remove("blog.example.com");
         manager.discover_apps().await.unwrap();
         assert_eq!(manager.asleep_apps(), vec!["shop.example.com".to_string()]);
+    }
+
+    /// Under `--dev` nothing starts on its own: an app that never sleeps
+    /// (`idle_timeout = 0`, the usual sign of jobs or crons) waits for its
+    /// first request like the others, and so does a site added later.
+    #[tokio::test]
+    async fn dev_mode_starts_no_app_on_its_own() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        site_with_app_infos(
+            &sites,
+            "blog.example.com",
+            "name = \"blog.example.com\"\ndomain = \"blog.example.com\"\nstart_script = \"sleep 60\"\n",
+        );
+        site_with_app_infos(
+            &sites,
+            "jobs.example.com",
+            "name = \"jobs.example.com\"\ndomain = \"jobs.example.com\"\n\
+             start_script = \"sleep 60\"\nidle_timeout = 0\n",
+        );
+        let config_manager = Arc::new(
+            crate::config::ConfigManager::new(temp_dir.path().join("proxy.conf").to_str().unwrap())
+                .unwrap(),
+        );
+        let port_manager =
+            Arc::new(PortManager::new(temp_dir.path().join("run").to_str().unwrap()).unwrap());
+        let manager =
+            AppManager::new(sites.to_str().unwrap(), port_manager, config_manager, true).unwrap();
+
+        manager.discover_apps().await.unwrap();
+        let mut asleep = manager.asleep_apps();
+        asleep.sort();
+        assert_eq!(asleep, vec!["blog.example.com", "jobs.example.com"]);
+
+        // A site added after startup is not started either.
+        site_with_app_infos(
+            &sites,
+            "new.example.com",
+            "name = \"new.example.com\"\ndomain = \"new.example.com\"\nstart_script = \"sleep 60\"\n",
+        );
+        manager.discover_apps().await.unwrap();
+        assert!(manager.is_asleep("new.example.com"));
+        for name in ["blog.example.com", "jobs.example.com", "new.example.com"] {
+            let app = manager.get_app(name).await.unwrap();
+            assert!(
+                app.blue.pid.is_none() && app.green.pid.is_none(),
+                "{name} was started"
+            );
+        }
     }
 
     /// `maintenance.flag`, `error_pages/` and `compress` reach the routing

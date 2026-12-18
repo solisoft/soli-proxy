@@ -1041,6 +1041,62 @@ fn parse_start_command(script: &str, port: u16, workers: u16) -> Result<(String,
     Ok((program, args))
 }
 
+/// Per-user directories a bare program name is also looked up in, under the
+/// home the app runs with: where `cargo install` and most installers put
+/// `soli`.
+const USER_BIN_DIRS: [&str; 2] = [".local/bin", ".cargo/bin"];
+
+/// The file a bare program name (`soli`) of a native launch runs: the first
+/// match on the launch's `PATH`, else in [`USER_BIN_DIRS`] under its `HOME`.
+/// `None` for a name with a slash, which is relative to the app directory,
+/// and when nothing matches.
+///
+/// The fallback is for a proxy started by systemd: a user manager starts it
+/// with its own minimal `PATH` (`/usr/local/bin:/usr/bin`), the login
+/// session's — which has `~/.local/bin` — arriving only later, so at boot
+/// `soli` was not found and no app could start until the proxy was
+/// restarted by hand. The child's `PATH` itself is left as it is: it is part
+/// of the launch fingerprint, and changing it would restart every adopted app.
+fn resolve_program(program: &str, env: &[(String, String)]) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('/') {
+        return None;
+    }
+    let var = |name: &str| {
+        env.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    let on_path = var("PATH")
+        .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let in_home = var("HOME")
+        .map(|home| {
+            USER_BIN_DIRS
+                .iter()
+                .map(|dir| Path::new(home).join(dir))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    on_path
+        .into_iter()
+        .chain(in_home)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 /// A native slot's launch; see `DeploymentManager::native_launch`.
 struct NativeLaunch {
     program: String,
@@ -1919,6 +1975,16 @@ impl DeploymentManager {
         #[cfg(not(unix))]
         let proxy_is_root = false;
 
+        // A bare name is run from where `resolve_program` finds it, so a
+        // proxy started with a minimal PATH still finds `~/.local/bin/soli`.
+        // Unresolved, it is left to the spawn, whose error then says so.
+        let resolved = resolve_program(program, &launch.env);
+        let program_path = resolved
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| program.clone());
+        let program = &program_path;
+
         // Under `systemd_scope` the program run is `systemd-run`, which
         // becomes the app (see `scope_argv`); it also switches the user.
         let (spawned_program, spawned_args) = match &launch.scope {
@@ -2008,25 +2074,46 @@ impl DeploymentManager {
             })
             .spawn()
         }
-        .with_context(|| {
-            if launch.scope.is_some() {
-                return format!(
+        .map_err(|e| {
+            let message = if launch.scope.is_some() {
+                format!(
                     "Failed to spawn `systemd-run` to start {} in a scope. \
                      `[apps] systemd_scope` needs systemd-run on the proxy's PATH; \
                      turn the setting off to start apps as plain processes.",
                     app.config.name
-                );
-            }
-            format!(
-                "Failed to spawn `{}` for {} (in {}) {}. \
-                 A `Permission denied` error usually means that user cannot execute the \
-                 program or traverse the working directory — check file ownership/permissions \
-                 (e.g. `ls -l {0}`) and that every parent directory is accessible to that user.",
-                program,
-                app.config.name,
-                app.path.display(),
-                run_as,
-            )
+                )
+            } else if e.kind() == std::io::ErrorKind::NotFound && resolved.is_none() {
+                let path = launch
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == "PATH")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or_default();
+                format!(
+                    "Failed to spawn `{}` for {} (in {}) {}: the program was found neither \
+                     on the PATH apps get ({}) nor in ~/.local/bin or ~/.cargo/bin. \
+                     A proxy started by systemd has the manager's PATH, not the login \
+                     shell's: set `Environment=PATH=…` in its unit, or give the start \
+                     command an absolute path. (The app directory must exist too.)",
+                    program,
+                    app.config.name,
+                    app.path.display(),
+                    run_as,
+                    path,
+                )
+            } else {
+                format!(
+                    "Failed to spawn `{}` for {} (in {}) {}. \
+                     A `Permission denied` error usually means that user cannot execute the \
+                     program or traverse the working directory — check file ownership/permissions \
+                     (e.g. `ls -l {0}`) and that every parent directory is accessible to that user.",
+                    program,
+                    app.config.name,
+                    app.path.display(),
+                    run_as,
+                )
+            };
+            anyhow::Error::new(e).context(message)
         })?;
 
         let pid = child.id().unwrap_or(0);
@@ -2225,16 +2312,7 @@ impl DeploymentManager {
         let current = if launch.program.contains('/') {
             Some(app.path.join(program))
         } else {
-            let path = launch
-                .env
-                .iter()
-                .find(|(k, _)| k == "PATH")
-                .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var("PATH").ok())
-                .unwrap_or_default();
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(program))
-                .find(|candidate| candidate.is_file())
+            resolve_program(&launch.program, &launch.env)
         };
         match current.and_then(|c| std::fs::metadata(c).ok()) {
             Some(now) => identity(&now) != identity(&running),
@@ -3123,6 +3201,58 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio::time::sleep;
+
+    fn fake_program(dir: &Path, name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// A proxy started at boot by a systemd user manager has
+    /// `PATH=/usr/local/bin:/usr/bin`: `soli` in `~/.local/bin` is still found.
+    #[test]
+    fn resolve_program_falls_back_to_user_bin_dirs() {
+        let home = TempDir::new().unwrap();
+        let soli = fake_program(&home.path().join(".local/bin"), "soli");
+        let env = env_of(&[
+            ("PATH", "/nonexistent-a:/nonexistent-b"),
+            ("HOME", home.path().to_str().unwrap()),
+        ]);
+        assert_eq!(super::resolve_program("soli", &env), Some(soli));
+
+        let cargo = fake_program(&home.path().join(".cargo/bin"), "only-cargo");
+        assert_eq!(super::resolve_program("only-cargo", &env), Some(cargo));
+    }
+
+    /// The PATH keeps precedence over the fallback, and a non-executable
+    /// file is not a match.
+    #[test]
+    fn resolve_program_prefers_path_and_skips_non_executables() {
+        let home = TempDir::new().unwrap();
+        let on_path = TempDir::new().unwrap();
+        fake_program(&home.path().join(".local/bin"), "soli");
+        let first = fake_program(on_path.path(), "soli");
+        let env = env_of(&[
+            ("PATH", on_path.path().to_str().unwrap()),
+            ("HOME", home.path().to_str().unwrap()),
+        ]);
+        assert_eq!(super::resolve_program("soli", &env), Some(first));
+
+        std::fs::write(on_path.path().join("data"), "x").unwrap();
+        assert_eq!(super::resolve_program("data", &env), None);
+        assert_eq!(super::resolve_program("missing", &env), None);
+        assert_eq!(super::resolve_program("./bin/soli", &env), None);
+    }
 
     /// Single-tenant validation has no site directory to compare against.
     fn validate_single_tenant(options: &str) -> anyhow::Result<Vec<String>> {
