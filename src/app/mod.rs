@@ -1900,7 +1900,7 @@ fn affected_app_names(
     paths: &HashSet<PathBuf>,
     trigger_file: &str,
 ) -> HashSet<String> {
-    const IGNORED_SEGMENTS: &[&str] = &["node_modules", ".git", "tmp", "target"];
+    const IGNORED_SEGMENTS: &[&str] = &["node_modules", ".git", ".soli", "tmp", "target"];
 
     let mut names = HashSet::new();
     for path in paths {
