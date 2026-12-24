@@ -4010,7 +4010,7 @@ async fn handle_websocket_request(
                 UrlResolution::StripPrefix(_) => &*match_path,
                 _ => req.uri().path(),
             };
-            let Some((url, base)) = select_target(
+            let Some((mut url, base)) = select_target(
                 matched,
                 path,
                 req.uri().query(),
@@ -4025,8 +4025,6 @@ async fn handle_websocket_request(
             // route on_request (deny / header rewrite), global and route
             // on_route (deny / target override) — before anything is
             // tunnelled.
-            #[cfg(feature = "scripting")]
-            let mut url = url;
             #[allow(unused_mut)]
             let mut overridden = false;
             #[cfg(feature = "scripting")]
@@ -4043,6 +4041,19 @@ async fn handle_websocket_request(
             }
             #[cfg(not(feature = "scripting"))]
             let _ = lua_engine;
+            // After Lua hooks so denied/redirected requests never wake an app
+            // and hook-chosen managed ports are also woken and kept alive for
+            // the lifetime of the WebSocket tunnel.
+            if let Some(ref manager) = app_manager {
+                if let Some(managed) = manager.wake_and_resolve_target_url(&url).await {
+                    let client_ip = crate::edge::client_ip(req.extensions());
+                    if let Some(ip) = client_ip {
+                        managed.open.note_visitor(ip);
+                    }
+                    ws_open = Some(managed.open.websocket(client_ip));
+                    url = managed.url;
+                }
+            }
             ws_target = Some((base, overridden));
             url
         }
@@ -4688,6 +4699,7 @@ async fn handle_regular_request(
                 tracing::debug!("auth refused {}", req.uri().path());
                 return Ok((denied, String::new(), vec![]));
             }
+            let mut _route_open: Option<crate::app::OpenRequest> = None;
             let (mut target_url, base_url) = {
                 let raw_path = req.uri().path();
                 let match_path = canonical_match_path(raw_path);
@@ -4709,7 +4721,15 @@ async fn handle_regular_request(
                     &load_balancer,
                 );
                 match target_selection {
-                    Some((url, base)) => (url, base),
+                    Some((mut url, base)) => {
+                        if let Some(ref manager) = app_manager {
+                            if let Some(managed) = manager.wake_and_resolve_target_url(&url).await {
+                                _route_open = Some(managed.open);
+                                url = managed.url;
+                            }
+                        }
+                        (url, base)
+                    }
                     None => {
                         // All targets are circuit-broken
                         let body = full(Bytes::from("Service Unavailable"));

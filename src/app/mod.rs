@@ -1423,6 +1423,8 @@ pub enum StaticRoute {
 pub struct AppRoutes {
     hosts: HashMap<String, Arc<AppRoute>>,
     ports: HashMap<u16, Arc<str>>,
+    /// App name -> currently active slot port (`live_port(app)`).
+    active_ports: HashMap<Arc<str>, u16>,
     /// Some app has a `maintenance.flag`: the request path looks hosts up
     /// for maintenance only then.
     any_maintenance: bool,
@@ -1621,9 +1623,40 @@ fn build_routes(
                 routes.ports.entry(port).or_insert_with(|| name.clone());
             }
         }
+        if let Some(live) = live_port(app) {
+            routes.active_ports.insert(name, live);
+        }
     }
 
     routes
+}
+
+/// A static-route target rewritten to a managed app's live slot port, with
+/// the activity guard that keeps the app awake while the request is in flight.
+pub struct ManagedTarget {
+    pub url: String,
+    pub open: OpenRequest,
+}
+
+/// Replace only the port digits in a `scheme://host:port...` authority,
+/// preserving the raw path and query verbatim (no `Url::parse` normalization).
+fn replace_loopback_port(url: &str, new_port: u16) -> Option<String> {
+    let rest_start = url.find("://").map(|i| i + 3)?;
+    let after_scheme = &url[rest_start..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let colon = authority.rfind(':')?;
+    let port_str = &authority[colon + 1..];
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut out = String::with_capacity(url.len() + 5);
+    out.push_str(&url[..rest_start + colon + 1]);
+    out.push_str(&new_port.to_string());
+    out.push_str(&after_scheme[auth_end..]);
+    Some(out)
 }
 
 /// The port of a loopback target URL (`http://127.0.0.1:20001/x`), parsed by
@@ -4424,6 +4457,41 @@ impl AppManager {
                 false
             }
         }
+    }
+
+    /// Resolved managed app target for a static `proxy.conf` rule: the URL
+    /// rewritten to the app's currently active slot port, plus an idle-tracking
+    /// guard held for the lifetime of the request or WebSocket tunnel.
+    pub async fn wake_and_resolve_target_url(&self, target_url: &str) -> Option<ManagedTarget> {
+        let old_port = loopback_port(target_url)?;
+        let name = self.routes().ports.get(&old_port).cloned()?;
+        let activity = self.activity_cell(&name);
+        activity.store(self.now_ms(), Ordering::Relaxed);
+        let open = OpenRequest::new(activity, self.epoch);
+        // Check both `is_waking` and `is_asleep`: `deploy()` moves the app
+        // from `asleep` to `waking` before the socket listens, so concurrent
+        // requests arriving during startup must also wait for `wake()`.
+        if self.is_waking(&name) || self.is_asleep(&name) {
+            if let Err(e) = self.wake(&name).await {
+                tracing::warn!(
+                    "Could not wake {} for route target {}: {}",
+                    name,
+                    target_url,
+                    e
+                );
+                return Some(ManagedTarget {
+                    url: target_url.to_owned(),
+                    open,
+                });
+            }
+        }
+        let new_port = self.routes().active_ports.get(&name).copied()?;
+        let url = if new_port == old_port {
+            target_url.to_owned()
+        } else {
+            replace_loopback_port(target_url, new_port).unwrap_or_else(|| target_url.to_owned())
+        };
+        Some(ManagedTarget { url, open })
     }
 
     /// Start a sleeping app on its current slot and return once it answers its
