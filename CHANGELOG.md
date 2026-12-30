@@ -2,8 +2,32 @@
 
 ## Unreleased
 
+## [1.13.14](https://github.com/solisoft/soli-proxy/compare/v1.13.13...v1.13.14) (2026-12-31)
+
+### Features
+
+* **A waiting page for a site that does not answer.** When a backend cannot be reached (`502`),
+  times out (`504`) or has all its circuits open (`503`), and when a known app has no running
+  instance (`421`), a browser's GET now gets an HTML page that tries again after 10 seconds, in
+  French or English. It used to get plain text when `[error_pages]` had no page for the status. An
+  app replaces it with `public/waiting.html` or `error_pages/waiting.html`, the operator with
+  `waiting.html` in `[error_pages] dir`. The status does not change, and clients that do not ask
+  for HTML keep the plain text.
+* **`--dev`: no app starts on its own.** Every app but `_admin` waits for its first request, at
+  startup and when a site is added, `idle_timeout = 0` included: no worker, job or cron runs on a
+  developer's machine before the app is used. An app found running is still adopted. Production
+  does not change.
+
 ### Bug Fixes
 
+* **A route of `proxy.conf` that points at a managed app follows it.** The request, or the
+  WebSocket, wakes the app when it sleeps, keeps it awake while it lasts, and goes to the slot that
+  is live. It used to go to the port written in the rule, even after a deploy had moved the app to
+  the other one.
+* **`soli` is found when systemd starts the proxy at boot.** A bare program name in a start script
+  is looked up on the `PATH`, then in `~/.local/bin` and `~/.cargo/bin`. With the short `PATH` of a
+  systemd user manager, no app could start until the proxy was restarted by hand.
+* **`--dev`: Soli's `.soli/` directory does not count as a file change.**
 * **`--dev`: an app on SQLite no longer restarts for ever.** A write to a database (`.sqlite`,
   `.sqlite3`, `.db`, `.db3`, and the `-wal`, `-shm` and `-journal` files beside it) does not
   count as a file change. Starting the app was enough to write one, so the proxy restarted it
