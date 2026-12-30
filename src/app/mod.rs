@@ -1922,7 +1922,17 @@ fn affected_app_names(
     paths: &HashSet<PathBuf>,
     trigger_file: &str,
 ) -> HashSet<String> {
-    const IGNORED_SEGMENTS: &[&str] = &["node_modules", ".git", ".soli", "tmp", "target"];
+    const IGNORED_SEGMENTS: &[&str] = &[
+        "node_modules",
+        ".git",
+        ".soli",
+        "tmp",
+        "target",
+        "__pycache__",
+    ];
+    // What a running app writes, at the top of its own directory only:
+    // `app/services/storage/` is code.
+    const DATA_DIRECTORIES: &[&str] = &["var", "storage"];
 
     let mut names = HashSet::new();
     for path in paths {
@@ -1941,7 +1951,12 @@ fn affected_app_names(
                 false
             }
         });
-        if skip || is_sqlite_file(relative) {
+        let in_data_directory = relative
+            .components()
+            .nth(1)
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|directory| DATA_DIRECTORIES.contains(&directory));
+        if skip || in_data_directory || is_sqlite_file(relative) {
             continue;
         }
 
@@ -7384,6 +7399,39 @@ health_check = "/status"
                 sites_dir.join("shop/db/development.sqlite3-wal"),
                 sites_dir.join("shop").join(file),
             ]);
+            assert_eq!(
+                affected_app_names(&sites_dir, &paths, "restart.txt"),
+                HashSet::from(["shop".to_string()]),
+                "{file} must restart the app"
+            );
+        }
+    }
+
+    #[test]
+    fn test_affected_app_names_skips_what_a_running_app_writes() {
+        let sites_dir = PathBuf::from("/sites");
+        let paths: HashSet<PathBuf> = [
+            sites_dir.join("desk/var"),
+            sites_dir.join("desk/var/worker.lock"),
+            sites_dir.join("desk/var/2/checkout/app/models/post.sl"),
+            sites_dir.join("shop/storage/attachments/ab/photo.png"),
+            sites_dir.join("desk/bin/__pycache__/desk.cpython-314.pyc"),
+        ]
+        .into_iter()
+        .collect();
+        let names = affected_app_names(&sites_dir, &paths, "restart.txt");
+        assert!(names.is_empty(), "restarted: {names:?}");
+    }
+
+    #[test]
+    fn test_affected_app_names_keeps_code_in_a_directory_named_storage() {
+        let sites_dir = PathBuf::from("/sites");
+        for file in [
+            "app/services/storage/upload.sl",
+            "app/views/var/index.html.slv",
+            "storage.sl",
+        ] {
+            let paths = HashSet::from([sites_dir.join("shop").join(file)]);
             assert_eq!(
                 affected_app_names(&sites_dir, &paths, "restart.txt"),
                 HashSet::from(["shop".to_string()]),

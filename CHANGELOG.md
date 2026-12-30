@@ -8,6 +8,11 @@
   `.sqlite3`, `.db`, `.db3`, and the `-wal`, `-shm` and `-journal` files beside it) does not
   count as a file change. Starting the app was enough to write one, so the proxy restarted it
   every eight seconds. Code, views and migrations still restart it.
+* **`--dev`: what a running app writes no longer restarts it.** The `var/` and `storage/`
+  directories at the top of an app (lock files, uploads) and Python's `__pycache__` do not count
+  as file changes. A worker that wrote its lock file in `var/` when it started was restarted for
+  ever. A directory of the same name deeper in the app, such as `app/services/storage/`, still
+  counts.
 
 ## [1.13.13](https://github.com/solisoft/soli-proxy/compare/v1.13.12...v1.13.13) (2026-12-12)
 
