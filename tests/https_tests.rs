@@ -325,7 +325,51 @@ async fn plain_http_is_redirected_to_https() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 421);
+    assert!(resp.headers().get("location").is_none());
+    assert_eq!(resp.text().await.unwrap(), "Misdirected Request");
+}
+
+/// A host the proxy does not serve gets the operator's 421 page over plain
+/// HTTP as it does over HTTPS; a client that asks for no HTML gets the text.
+#[tokio::test]
+async fn unknown_host_gets_the_same_page_over_http_and_https() {
+    let pages = tempfile::tempdir().unwrap();
+    std::fs::write(pages.path().join("421.html"), "nobody at {{host}}").unwrap();
+    let proxy = start_proxy(
+        "site.test -> http://127.0.0.1:9/\n",
+        "",
+        &format!("[error_pages]\ndir = \"{}\"\n", pages.path().display()),
+    )
+    .await;
+    for (scheme, tls, port) in [("http", false, proxy.http), ("https", true, proxy.https)] {
+        let url = format!("{scheme}://nowhere.test:{port}/");
+        let client = reqwest_client(tls, port);
+        let resp = client
+            .get(&url)
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 421, "{scheme}");
+        let page = resp.text().await.unwrap();
+        assert!(
+            page.starts_with("nobody at nowhere.test"),
+            "{scheme}: {page}"
+        );
+        let resp = client
+            .get(&url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 421, "{scheme}");
+        assert_eq!(
+            resp.text().await.unwrap(),
+            "Misdirected Request",
+            "{scheme}"
+        );
+    }
 }
 
 /// `hsts_max_age_seconds = 0` turns HSTS off.
