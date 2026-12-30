@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+* **`--dev`: an app on SQLite no longer restarts for ever.** A write to a database (`.sqlite`,
+  `.sqlite3`, `.db`, `.db3`, and the `-wal`, `-shm` and `-journal` files beside it) does not
+  count as a file change. Starting the app was enough to write one, so the proxy restarted it
+  every eight seconds. Code, views and migrations still restart it.
+
 ## [1.13.13](https://github.com/solisoft/soli-proxy/compare/v1.13.12...v1.13.13) (2026-12-12)
 
 ### Bug Fixes

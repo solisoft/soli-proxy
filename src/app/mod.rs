@@ -1893,7 +1893,29 @@ fn sync_site_watches(
     }
 }
 
-/// Extract app names from changed file paths, filtering out irrelevant directories.
+/// Whether `path` is a SQLite database, or one of the files SQLite keeps beside
+/// it (`-wal`, `-shm`, `-journal`). An app writes them while it runs, and opening
+/// the database is enough: restarting on such a write makes the new process
+/// write in turn, and the app restarts for ever.
+fn is_sqlite_file(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &["sqlite", "sqlite3", "db", "db3"];
+    const SIDE_FILES: &[&str] = &["-wal", "-shm", "-journal"];
+
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let database = SIDE_FILES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    Path::new(database)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| EXTENSIONS.contains(&extension))
+}
+
+/// Extract app names from changed file paths, filtering out irrelevant directories
+/// and the databases the apps write.
 /// Each path is expected to be under `sites_dir/<app_name>/...`.
 fn affected_app_names(
     sites_dir: &Path,
@@ -1919,7 +1941,7 @@ fn affected_app_names(
                 false
             }
         });
-        if skip {
+        if skip || is_sqlite_file(relative) {
             continue;
         }
 
@@ -7325,6 +7347,49 @@ health_check = "/status"
         let names = affected_app_names(&sites_dir, &paths, "restart.txt");
         assert_eq!(names.len(), 1);
         assert!(names.contains("foo.example.com"));
+    }
+
+    #[test]
+    fn test_affected_app_names_skips_sqlite_databases() {
+        let sites_dir = PathBuf::from("/sites");
+        for file in [
+            "db/development.sqlite3",
+            "db/development.sqlite3-wal",
+            "db/development.sqlite3-shm",
+            "db/development.sqlite3-journal",
+            "storage/app.sqlite",
+            "data.db",
+            "data.db-wal",
+            "data.db3",
+        ] {
+            let paths = HashSet::from([sites_dir.join("shop").join(file)]);
+            assert!(
+                affected_app_names(&sites_dir, &paths, "restart.txt").is_empty(),
+                "{file} must not restart the app"
+            );
+        }
+    }
+
+    #[test]
+    fn test_affected_app_names_keeps_code_next_to_a_database() {
+        let sites_dir = PathBuf::from("/sites");
+        for file in [
+            "db/migrations/001_create_posts.sl",
+            "db/seeds.sl",
+            "app/models/sqlite.sl",
+            "config/db",
+            "public/js/draft-journal",
+        ] {
+            let paths = HashSet::from([
+                sites_dir.join("shop/db/development.sqlite3-wal"),
+                sites_dir.join("shop").join(file),
+            ]);
+            assert_eq!(
+                affected_app_names(&sites_dir, &paths, "restart.txt"),
+                HashSet::from(["shop".to_string()]),
+                "{file} must restart the app"
+            );
+        }
     }
 
     #[test]
