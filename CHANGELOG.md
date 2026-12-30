@@ -13,6 +13,10 @@
   as file changes. A worker that wrote its lock file in `var/` when it started was restarted for
   ever. A directory of the same name deeper in the app, such as `app/services/storage/`, still
   counts.
+* **An unknown host gets its error page over plain HTTP too.** With `force_https`, `http://` on
+  a name the proxy does not serve answered `400 Bad Request` in plain text. It now answers `421`,
+  as `https://` does, so a browser gets the `421.html`, `4xx.html` or `default.html` of
+  `[error_pages] dir`. A `Host` header that is not a host name still gets the `400`.
 
 ## [1.13.13](https://github.com/solisoft/soli-proxy/compare/v1.13.12...v1.13.13) (2026-12-12)
 

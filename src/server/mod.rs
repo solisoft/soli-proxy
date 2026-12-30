@@ -3046,7 +3046,7 @@ async fn handle_request_inner(
         // matches (Domain/DomainPath/Exact/Prefix/Regex/Default — so path-based
         // and catch-all routes still redirect), or if it's a managed app domain.
         // Cluster-pushed domains count too. Without them a plain-HTTP request
-        // for a domain the cluster routes was answered 400 here, before the
+        // for a domain the cluster routes was refused here, before the
         // redirect to the HTTPS side that serves it.
         // The Location is rebuilt from a strictly parsed host[:port], never
         // from the raw header: `Host: example.com:@evil.com` passed the
@@ -3068,20 +3068,25 @@ async fn handle_request_inner(
             }
             None => false,
         };
-        let host_for_redirect = if let (true, Some((bare, port))) = (host_ok, parsed) {
-            match port {
-                Some(p) => format!("{}:{}", bare, p),
-                None => bare.to_string(),
+        let host_for_redirect = match parsed {
+            Some((bare, Some(port))) if host_ok => format!("{bare}:{port}"),
+            Some((bare, None)) if host_ok => bare.to_string(),
+            // A name nothing here serves gets the answer HTTPS gives it, so
+            // the operator's 421 page too: a browser given a bare name tries
+            // plain HTTP first. Only a Host that is no name at all is a bad
+            // request.
+            _ => {
+                let (status, body) = match parsed {
+                    Some(_) => (421, "Misdirected Request"),
+                    None => (400, "Bad Request"),
+                };
+                metrics.record_request(0, 0, status, start_time.elapsed());
+                return Ok(Response::builder()
+                    .status(status)
+                    .header("Content-Type", "text/plain")
+                    .body(full(Bytes::from(body)))
+                    .unwrap());
             }
-        } else {
-            let duration = start_time.elapsed();
-            metrics.record_request(0, 0, 400, duration);
-            let body = full(Bytes::from("Bad Request"));
-            return Ok(Response::builder()
-                .status(400)
-                .header("Content-Type", "text/plain")
-                .body(body)
-                .unwrap());
         };
         let path = req.uri().path();
         let query = req
