@@ -10,7 +10,7 @@ class DocsController extends Controller {
     fn apps(req) {
         render("docs/apps", {
             "title": "Apps",
-            "description": "Host apps: app.infos, blue-green deploys, scale to zero, maintenance, per-site settings.",
+            "description": "Host apps and static/Markdown sites: app.infos, [static], blue-green deploys, scale to zero, maintenance, per-site settings.",
             "path": "/docs/apps"
         })
     }
@@ -66,7 +66,7 @@ class DocsController extends Controller {
     fn benchmark(req) {
         render("docs/benchmark", {
             "title": "Benchmark",
-            "description": "Soli Proxy throughput and latency, measured, and how to reproduce the numbers.",
+            "description": "Soli Proxy micro-benchmarks, end-to-end throughput, [static] latency and memory footprint, and how to reproduce the numbers.",
             "path": "/docs/benchmark"
         })
     }

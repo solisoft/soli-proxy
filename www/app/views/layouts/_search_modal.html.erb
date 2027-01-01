@@ -1,0 +1,340 @@
+<style>
+h2[id], h3[id], div[id], section[id] { scroll-margin-top: 5rem; }
+.search-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.3125rem 0.625rem;
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--soft);
+    box-shadow: inset 0 0 0 1px var(--rule);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 13px;
+    line-height: 1.25;
+    cursor: pointer;
+    transition: color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+.search-trigger:hover {
+    color: var(--fg);
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.2);
+}
+.search-trigger kbd {
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--rule);
+    border-radius: 4px;
+    padding: 0.0625rem 0.3125rem;
+}
+.search-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 5.5rem 1rem 1rem;
+    background: rgb(5 7 10 / 0.78);
+    backdrop-filter: blur(8px);
+}
+.search-modal.open { display: flex; }
+#searchModal .search-dialog {
+    width: 100%;
+    max-width: 42rem;
+    background: var(--panel);
+    border-radius: 8px;
+    box-shadow: 0 32px 80px -16px rgb(0 0 0 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.12);
+    overflow: hidden;
+}
+#searchModal .search-header {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.875rem 1rem;
+    border-bottom: 1px solid var(--rule);
+}
+#searchInput {
+    flex: 1;
+    min-width: 0;
+    background: var(--ink);
+    color: var(--fg);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 0.625rem 0.875rem;
+    font-family: 'Geist', ui-sans-serif, system-ui, sans-serif;
+    font-size: 0.95rem;
+    outline: none;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+#searchInput:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgb(0 212 170 / 0.18);
+}
+#searchInput::placeholder { color: var(--muted); }
+#searchModal .search-kbd {
+    background: var(--ink);
+    border: 1px solid var(--rule);
+    color: var(--muted);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 11px;
+    padding: 0.1875rem 0.4375rem;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+#searchResults {
+    overflow-y: auto;
+    padding: 0.5rem;
+    max-height: calc(100vh - 230px);
+}
+#searchModal .search-empty {
+    text-align: center;
+    padding: 2rem 1rem;
+    font-size: 0.875rem;
+    color: var(--soft);
+}
+#searchModal .search-group {
+    padding: 0.625rem 0.875rem 0.25rem;
+    color: var(--accent);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+#searchModal .search-result-item {
+    display: block;
+    padding: 0.6875rem 0.875rem;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+#searchModal .search-result-item:hover,
+#searchModal .search-result-item.is-active {
+    background: var(--select);
+    border-color: var(--accent-dim);
+}
+#searchModal .search-title {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--fg);
+}
+#searchModal .search-kind {
+    color: var(--muted);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 400;
+    flex-shrink: 0;
+}
+#searchModal .search-signature {
+    display: block;
+    margin-top: 0.1875rem;
+    color: var(--cyan);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 0.76rem;
+}
+#searchModal .search-summary {
+    color: var(--soft);
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    margin-top: 0.25rem;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+#searchModal .search-footer {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.625rem 1rem;
+    border-top: 1px solid var(--rule);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 11px;
+    color: var(--muted);
+}
+#searchModal .search-footer span {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3125rem;
+}
+#searchModal .search-footer .search-engine {
+    margin-left: auto;
+}
+</style>
+
+<div id="searchModal" role="dialog" aria-modal="true" aria-label="Search documentation" class="search-modal" onclick="closeSearchModal(event)">
+    <div class="search-dialog" onclick="event.stopPropagation()">
+        <div class="search-header">
+            <svg width="18" height="18" style="color: var(--accent); flex-shrink: 0;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="10" cy="10" r="7" />
+                <path stroke-linecap="round" d="m15 15 6 6" />
+            </svg>
+            <input type="text" id="searchInput" aria-label="Search documentation" aria-controls="searchResults" placeholder="Search config, [static], @auth, CLI, benchmarks..." oninput="handleSearch(this.value)" autocomplete="off" spellcheck="false">
+            <kbd class="search-kbd">ESC</kbd>
+        </div>
+        <div id="searchResults">
+            <div class="search-empty">Type to search docs, directives, config &amp; changelog&hellip;</div>
+        </div>
+        <div class="search-footer">
+            <span><kbd class="search-kbd">&uarr;</kbd><kbd class="search-kbd">&darr;</kbd> Navigate</span>
+            <span><kbd class="search-kbd">&crarr;</kbd> Open</span>
+            <span><kbd class="search-kbd">ESC</kbd> Close</span>
+            <span class="search-engine">Zeus Wasm</span>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    // The layout is swapped on instant navigation. Keep the worker, and find
+    // the current modal by id rather than retaining a detached DOM subtree.
+    if (window.__soliProxySearchInit) return;
+    window.__soliProxySearchInit = true;
+    const engine = '<%= public_path("js/docs-search.js") %>';
+    const urls = {
+        index: '<%= public_path("js/search-index.json") %>',
+        sections: '<%= public_path("js/search-sections.json.gz") %>',
+        zeus: '<%= public_path("js/zeus/search.js") %>'
+    };
+    let send, worker, pending, previousFocus, moved;
+    const get = id => document.getElementById(id);
+    const prompt = 'Type to search docs, directives, config & changelog…';
+
+    function element(tag, style, text) {
+        const node = document.createElement(tag);
+        node.className = style;
+        node.textContent = text;
+        return node;
+    }
+
+    function status(message) {
+        const list = get('searchResults');
+        if (list) list.replaceChildren(element('div', 'search-empty', message));
+    }
+
+    function display({query, results, error}) {
+        if (error) {
+            if (worker) worker.terminate();
+            send = worker = null;
+            status('Search unavailable. Type to retry.');
+            return;
+        }
+        const list = get('searchResults');
+        const input = get('searchInput');
+        if (!list || !input || input.value !== query) return;
+        if (!results.length) return status('No results found');
+        // Keep the best category first, and preserve the selected URL when
+        // full-text results arrive while someone navigates the initial list.
+        const selected = list.querySelector('.is-active');
+        const keep = moved && selected && selected.getAttribute('href');
+        const groups = new Map();
+        for (const item of results) {
+            if (!groups.has(item.group)) groups.set(item.group, []);
+            groups.get(item.group).push(item);
+        }
+        list.replaceChildren();
+        let active;
+        for (const [group, items] of groups) {
+            list.append(element('div', 'search-group', group));
+            for (const item of items) {
+                const link = document.createElement('a');
+                link.href = item.path;
+                link.className = 'search-result-item';
+                link.addEventListener('click', () => closeSearchModal());
+                const line = element('div', 'search-title', item.title);
+                line.append(element('small', 'search-kind', item.category || item.type));
+                link.append(line);
+                if (item.signature) link.append(element('code', 'search-signature', item.signature));
+                if (item.description) link.append(element('p', 'search-summary', item.description));
+                list.append(link);
+                if (item.path === keep) active = link;
+            }
+        }
+        if (!active) list.scrollTop = 0;
+        (active || list.querySelector('a')).classList.add('is-active');
+    }
+
+    async function localSearch() {
+        if (worker) worker.terminate();
+        worker = null;
+        send = message => { pending = message; };
+        try {
+            const module = await import(engine);
+            send = module.connect(display);
+            send({urls});
+            if (pending) send(pending);
+        } catch { display({error: true}); }
+    }
+
+    function start() {
+        if (send) return;
+        try {
+            worker = new Worker(engine, {type: 'module'});
+            worker.onmessage = event => display(event.data);
+            worker.onerror = localSearch;
+            send = message => worker.postMessage(message);
+            send({urls});
+        } catch { localSearch(); }
+    }
+
+    window.handleSearch = query => {
+        moved = false;
+        pending = {query};
+        if (!query.trim()) return status(prompt);
+        start();
+        status('Searching…');
+        send(pending);
+    };
+
+    window.openSearchModal = function () {
+        const modal = get('searchModal');
+        if (!modal) return;
+        if (!modal.classList.contains('open')) previousFocus = document.activeElement;
+        modal.classList.add('open');
+        document.body.classList.add('overflow-hidden');
+        const input = get('searchInput');
+        input.focus();
+        input.select();
+        start();
+        handleSearch(input.value);
+    };
+
+    window.closeSearchModal = function (event) {
+        const modal = get('searchModal');
+        if (!modal || (event && event.target !== modal)) return;
+        modal.classList.remove('open');
+        document.body.classList.remove('overflow-hidden');
+        if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+        previousFocus = null;
+    };
+
+    document.addEventListener('keydown', function (event) {
+        const modal = get('searchModal');
+        if (!modal || event.isComposing) return;
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+            event.preventDefault();
+            openSearchModal();
+            return;
+        }
+        if (!modal.classList.contains('open')) return;
+        if (event.key === 'Escape') return closeSearchModal();
+        if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
+        const links = Array.from(modal.querySelectorAll('.search-result-item'));
+        if (!links.length) return;
+        event.preventDefault();
+        const current = links.findIndex(link => link.classList.contains('is-active'));
+        if (event.key === 'Enter') return links[Math.max(0, current)].click();
+        moved = true;
+        const next = (current + (event.key === 'ArrowDown' ? 1 : -1) + links.length) % links.length;
+        links.forEach((link, i) => link.classList.toggle('is-active', i === next));
+        links[next].scrollIntoView({block: 'nearest'});
+    });
+})();
+</script>

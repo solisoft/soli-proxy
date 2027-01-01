@@ -53,37 +53,282 @@
                     </div>
 
                     <p class="text-gray-400 leading-relaxed mb-6">
-                        All benchmarks are run using Criterion.rs, a statistics-driven benchmarking library for Rust. The tests measure core proxy components including routing, load balancing, circuit breakers, and metrics collection.
+                        Micro-benchmarks are run using Criterion.rs 0.5 for core proxy components (routing, load balancing, circuit breakers, metrics, and config parsing). End-to-end throughput is measured with <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">httptest</code> and <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">oha</code>, and static-site memory footprint is read from <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">/proc/&lt;pid&gt;/smaps_rollup</code> on isolated instances.
                     </p>
 
                     <div class="rounded-xl bg-gray-900 border border-white/10 p-5 mb-8">
                         <table class="w-full text-sm">
                             <tbody class="divide-y divide-white/5">
                                 <tr>
-                                    <td class="py-3 text-gray-400">Benchmark Framework</td>
-                                    <td class="py-3 text-white font-mono">Criterion.rs 0.5</td>
+                                    <td class="py-3 text-gray-400">Micro-benchmarks</td>
+                                    <td class="py-3 text-white font-mono">Criterion.rs 0.5 (release, LTO, opt-level=3)</td>
                                 </tr>
                                 <tr>
-                                    <td class="py-3 text-gray-400">Build Profile</td>
-                                    <td class="py-3 text-white font-mono">release (LTO, opt-level=3)</td>
+                                    <td class="py-3 text-gray-400">Sample Size / Warmup</td>
+                                    <td class="py-3 text-white font-mono">100 samples, 3s warmup</td>
                                 </tr>
                                 <tr>
-                                    <td class="py-3 text-gray-400">Sample Size</td>
-                                    <td class="py-3 text-white font-mono">100 samples per benchmark</td>
+                                    <td class="py-3 text-gray-400">End-to-End Proxy</td>
+                                    <td class="py-3 text-white font-mono">httptest (50k requests, c=200)</td>
                                 </tr>
                                 <tr>
-                                    <td class="py-3 text-gray-400">Warmup Time</td>
-                                    <td class="py-3 text-white font-mono">3 seconds</td>
+                                    <td class="py-3 text-gray-400">Static Throughput (<code class="text-cyan-300 text-xs">[static]</code>)</td>
+                                    <td class="py-3 text-white font-mono">oha on rocky-build2 (28 cores, lto=thin, codegen-units=16)</td>
+                                </tr>
+                                <tr>
+                                    <td class="py-3 text-gray-400">Static Memory</td>
+                                    <td class="py-3 text-white font-mono">Local isolated instance, /proc/&lt;pid&gt;/smaps_rollup</td>
                                 </tr>
                             </tbody>
                         </table>
                     </div>
                 </div>
 
+                <!-- End-to-End Throughput -->
+                <div class="reveal-on-scroll mt-16">
+                    <div class="flex items-center gap-3 mb-6">
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-400 text-lg font-bold">2</div>
+                        <h2 class="text-2xl font-bold text-white" id="end-to-end" style="scroll-margin-top: 6rem">End-to-End Throughput</h2>
+                    </div>
+
+                    <p class="text-gray-400 leading-relaxed mb-6">
+                        HTTP throughput and latency measured over 50,000 requests at 200 concurrent connections with <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">httptest</code> (the same numbers reported in the repository README).
+                    </p>
+
+                    <div class="rounded-xl bg-gray-900 border border-white/10 overflow-hidden mb-8">
+                        <table class="w-full text-sm">
+                            <thead class="bg-white/5">
+                                <tr>
+                                    <th class="text-left py-3 px-4 text-gray-400 font-medium">Endpoint</th>
+                                    <th class="text-right py-3 px-4 text-gray-400 font-medium">Throughput</th>
+                                    <th class="text-right py-3 px-4 text-gray-400 font-medium">p50</th>
+                                    <th class="text-right py-3 px-4 text-gray-400 font-medium">p95</th>
+                                    <th class="text-right py-3 px-4 text-gray-400 font-medium">p99</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-white/5">
+                                <tr>
+                                    <td class="py-3 px-4 text-white">Proxy (default route &rarr; backend)</td>
+                                    <td class="py-3 px-4 text-right text-emerald-400 font-mono">228,196 req/s</td>
+                                    <td class="py-3 px-4 text-right text-gray-400 font-mono">0.64 ms</td>
+                                    <td class="py-3 px-4 text-right text-gray-400 font-mono">0.92 ms</td>
+                                    <td class="py-3 px-4 text-right text-gray-400 font-mono">1.20 ms</td>
+                                </tr>
+                                <tr>
+                                    <td class="py-3 px-4 text-white">Admin API (GET /api/v1/status)</td>
+                                    <td class="py-3 px-4 text-right text-emerald-400 font-mono">508,049 req/s</td>
+                                    <td class="py-3 px-4 text-right text-gray-400 font-mono">0.37 ms</td>
+                                    <td class="py-3 px-4 text-right text-gray-400 font-mono">0.58 ms</td>
+                                    <td class="py-3 px-4 text-right text-gray-400 font-mono">0.71 ms</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Static Sites Throughput -->
+                <div class="reveal-on-scroll mt-16">
+                    <div class="flex items-center gap-3 mb-6">
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-500/10 text-cyan-400 text-lg font-bold">3</div>
+                        <h2 class="text-2xl font-bold text-white" id="static-sites" style="scroll-margin-top: 6rem">Static Sites (<code class="text-cyan-300 text-xl bg-cyan-500/10 px-2 py-0.5 rounded">[static]</code>) Throughput</h2>
+                    </div>
+
+                    <p class="text-gray-400 leading-relaxed mb-6">
+                        Measured on <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">rocky-build2</code> (28 cores, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">lto=thin</code>, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">codegen-units=16</code>) using <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">oha</code>. Every run completed with 100.00% HTTP 200 responses.
+                    </p>
+
+                    <div class="rounded-xl bg-gray-900 border border-white/10 overflow-hidden mb-6">
+                        <div class="overflow-x-auto">
+                            <table class="w-full text-sm">
+                                <thead class="bg-white/5">
+                                    <tr>
+                                        <th class="text-left py-3 px-4 text-gray-400 font-medium">Workload</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">Conc.</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">Throughput</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">p50</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">p95</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">p99</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-white/5">
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">ok.txt (2 B plain text, disk)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">162,925 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.16 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.60 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">ok.txt (2 B plain text, disk)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">100</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">166,189 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.57 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">1.33 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">ok.txt (2 B plain text, disk)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">200</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">166,401 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">1.07 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">3.32 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">ok.md (2 B, cached RAM)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32</td>
+                                        <td class="py-3 px-4 text-right text-cyan-300 font-mono">297,914 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.096 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.25 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">ok.md (2 B, cached RAM)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">100</td>
+                                        <td class="py-3 px-4 text-right text-cyan-300 font-mono">293,495 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.32 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.75 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">ok.md (2 B, cached RAM)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">200</td>
+                                        <td class="py-3 px-4 text-right text-cyan-300 font-mono">295,141 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.64 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">1.50 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">HTML 4 KiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">1</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">41,379 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">22 &micro;s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">30 &micro;s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">37 &micro;s</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">HTML 4 KiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">157,213 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.17 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.45 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.62 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">HTML 200 KiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">1</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">14,966 req/s <span class="text-xs text-gray-500">(~2.9 GiB/s)</span></td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">66 &micro;s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">81 &micro;s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">94 &micro;s</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">HTML 200 KiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">35,609 req/s <span class="text-xs text-gray-500">(~6.8 GiB/s)</span></td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.83 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">1.64 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">2.07 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">Markdown 150 KiB (cached)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32</td>
+                                        <td class="py-3 px-4 text-right text-cyan-300 font-mono">88,633 req/s <span class="text-xs text-gray-500">(~20.3 GiB/s)</span></td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.33 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.61 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">0.80 ms</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">Markdown 150 KiB (cache thrash, 200 files &gt; 8 MiB)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32</td>
+                                        <td class="py-3 px-4 text-right text-yellow-400 font-mono">3,790 req/s</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">9.99 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">11.51 ms</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">12.07 ms</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <p class="text-sm text-gray-400 mb-6">
+                        <strong class="text-white">Why disk plateaus around 166k req/s while cached Markdown hits 298k req/s:</strong> streaming a file from disk takes two hops to the blocking pool (resolve/open/fstat, then <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">tokio::fs::File::poll_read</code>), whereas a cached Markdown hit makes one hop (resolve/open/fstat) and returns the pre-rendered bytes directly. Memory observed after the heavy <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">oha</code> runs: <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">ok.md</code> (after 4.15M requests) <code class="text-cyan-300 text-xs">PSS=67.2 / Anon=52.3 MiB</code> (idle <code class="text-cyan-300 text-xs">20.6 / 6.5</code>); HTML 200 KiB <code class="text-cyan-300 text-xs">66.8 / 51.0 MiB</code> (idle <code class="text-cyan-300 text-xs">23.4 / 8.4</code>); MD 150 KiB thrash <code class="text-cyan-300 text-xs">53.4 / 37.5 MiB</code> (idle <code class="text-cyan-300 text-xs">21.2 / 6.4</code>).
+                    </p>
+                </div>
+
+                <!-- Static Sites Memory Footprint -->
+                <div class="reveal-on-scroll mt-16">
+                    <div class="flex items-center gap-3 mb-6">
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-400 text-lg font-bold">4</div>
+                        <h2 class="text-2xl font-bold text-white" id="static-memory" style="scroll-margin-top: 6rem">Static Sites Memory Footprint</h2>
+                    </div>
+
+                    <p class="text-gray-400 leading-relaxed mb-6">
+                        Individual memory impact measured on isolated local instances (<code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">/proc/&lt;pid&gt;/smaps_rollup</code>) against 200 &times; 200&nbsp;KiB <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">.html</code> files and 200 &times; 150&nbsp;KiB <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">.md</code> files with a <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">layout.html</code> wrapper. Baseline idle proxy before adding <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">[static]</code>: <code class="text-cyan-300 text-xs">PSS=20.1 MiB, RSS=22.7 MiB, Anon=5.9 MiB</code>; after: <code class="text-cyan-300 text-xs">PSS=25.5 MiB, RSS=28.0 MiB, Anon=6.0 MiB</code>.
+                    </p>
+
+                    <div class="rounded-xl bg-gray-900 border border-white/10 overflow-hidden mb-6">
+                        <div class="overflow-x-auto">
+                            <table class="w-full text-sm">
+                                <thead class="bg-white/5">
+                                    <tr>
+                                        <th class="text-left py-3 px-4 text-gray-400 font-medium">Scenario</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">Idle (PSS / Anon)</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">200 seq (&Delta;PSS / &Delta;Anon)</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">800 @32 (&Delta;PSS / &Delta;Anon)</th>
+                                        <th class="text-right py-3 px-4 text-gray-400 font-medium">12s idle (PSS / Anon)</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-white/5">
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">HTML only (<code class="text-gray-400 text-xs">markdown = false</code>)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">25.0 / 6.0 MiB</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">+0.8 / +0.7 MiB</td>
+                                        <td class="py-3 px-4 text-right text-emerald-400 font-mono">+7.6 / +7.5 MiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">32.0 / 13.0 MiB</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">Markdown only (<code class="text-gray-400 text-xs">soli-md-0..3</code>)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">25.0 / 6.0 MiB</td>
+                                        <td class="py-3 px-4 text-right text-yellow-400 font-mono">+19.4 / +19.1 MiB</td>
+                                        <td class="py-3 px-4 text-right text-yellow-400 font-mono">+25.1 / +24.8 MiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">50.0 / 30.8 MiB</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">Markdown cold only (800 @32)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">25.1 / 6.0 MiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-500 font-mono">&mdash;</td>
+                                        <td class="py-3 px-4 text-right text-yellow-400 font-mono">+23.1 / +22.9 MiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">48.2 / 28.9 MiB</td>
+                                    </tr>
+                                    <tr>
+                                        <td class="py-3 px-4 text-white">Combined (HTML + MD)</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">25.5 / 6.0 MiB</td>
+                                        <td class="py-3 px-4 text-right text-yellow-400 font-mono">+0.5 / +0.5 html, +19.0 / +19.0 md</td>
+                                        <td class="py-3 px-4 text-right text-yellow-400 font-mono">+25.3 / +25.3 MiB</td>
+                                        <td class="py-3 px-4 text-right text-gray-400 font-mono">50.8 / 31.3 MiB</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="rounded-xl bg-emerald-500/5 border border-emerald-500/20 p-5 mb-8">
+                        <div class="flex items-start gap-3">
+                            <svg class="w-5 h-5 text-emerald-400 mt-0.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                            <div>
+                                <h4 class="text-white font-medium mb-1">Why Markdown renders use a dedicated 4-thread pool</h4>
+                                <p class="text-gray-400 text-sm">Earlier runs on Tokio&rsquo;s generic blocking pool reached <code class="text-yellow-400 text-xs">PSS=83.0 / Anon=64.1 MiB (+58.0 MiB &Delta;Anon)</code> spread across 51 threads and 15 glibc arenas &mdash; flat across four waves (<code class="text-gray-300 text-xs">+58.5, +57.8, +54.2, +60.3 MiB</code>), showing arena retention rather than a leak. Setting <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">MALLOC_ARENA_MAX=2</code> brought it down to <code class="text-cyan-300 text-xs">+21.8 MiB</code>; pinning rendering to the dedicated <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">soli-md-0..3</code> pool with reusable scratch buffers achieves <code class="text-emerald-400 text-xs">+24.8 MiB &Delta;Anon</code> with no allocator environment variables.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Rule Matching -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">2</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">5</div>
                         <h2 class="text-2xl font-bold text-white" id="routing">Rule Matching Performance</h2>
                     </div>
 
@@ -139,7 +384,7 @@
                 <!-- Rule Scaling -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">3</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">6</div>
                         <h2 class="text-2xl font-bold text-white" id="scaling">Rule Scaling Performance</h2>
                     </div>
 
@@ -190,7 +435,7 @@
                 <!-- Circuit Breaker -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">4</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">7</div>
                         <h2 class="text-2xl font-bold text-white" id="circuit-breaker">Circuit Breaker Performance</h2>
                     </div>
 
@@ -241,7 +486,7 @@
                 <!-- Load Balancer -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">5</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">8</div>
                         <h2 class="text-2xl font-bold text-white" id="load-balancer">Load Balancer Performance</h2>
                     </div>
 
@@ -282,7 +527,7 @@
                 <!-- Metrics -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">6</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">9</div>
                         <h2 class="text-2xl font-bold text-white" id="metrics">Metrics Collection</h2>
                     </div>
 
@@ -323,7 +568,7 @@
                 <!-- Config Parsing -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">7</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">10</div>
                         <h2 class="text-2xl font-bold text-white" id="config">Config Parsing</h2>
                     </div>
 
@@ -371,12 +616,12 @@
                 <!-- Run Benchmarks -->
                 <div class="reveal-on-scroll mt-16">
                     <div class="flex items-center gap-3 mb-6">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">8</div>
+                        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400 text-lg font-bold">11</div>
                         <h2 class="text-2xl font-bold text-white" id="run">Running Benchmarks</h2>
                     </div>
 
                     <p class="text-gray-400 leading-relaxed mb-6">
-                        To run these benchmarks locally, use Cargo bench:
+                        To reproduce the micro-benchmarks and end-to-end throughput numbers locally:
                     </p>
 
                     <div class="rounded-2xl bg-gray-950 ring-1 ring-white/10 overflow-hidden mb-6">
@@ -389,14 +634,17 @@
                             </div>
                             <button onclick="copyCode(this)" class="text-xs text-gray-500 hover:text-white transition-colors px-2 py-1 rounded hover:bg-white/5">Copy</button>
                         </div>
-                        <pre class="p-4 text-sm leading-relaxed overflow-x-auto"><code><span class="tc"># Run all benchmarks</span>
+                        <pre class="p-4 text-sm leading-relaxed overflow-x-auto"><code><span class="tc"># Run all Criterion micro-benchmarks</span>
 cargo bench
 
-<span class="tc"># Run specific benchmark</span>
+<span class="tc"># Run a specific benchmark</span>
 cargo bench -- routing
 
 <span class="tc"># View HTML report</span>
-open target/criterion/report/index.html</code></pre>
+open target/criterion/report/index.html
+
+<span class="tc"># End-to-end proxy throughput test</span>
+cargo run --release --bin httptest -- --requests 50000 --concurrency 200</code></pre>
                     </div>
                 </div>
 

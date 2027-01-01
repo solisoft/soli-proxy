@@ -49,7 +49,7 @@
                 <!-- 1. TLS MODES -->
                 <!-- ============================================================ -->
                 <div class="mb-16 ">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="tls-modes" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-400 text-sm font-bold">1</span>
                         TLS Modes
                     </h2>
@@ -127,7 +127,7 @@
                 <!-- 2. CERTIFICATE AUTO-PROVISIONING -->
                 <!-- ============================================================ -->
                 <div class="mb-16 ">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="certificates" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-400 text-sm font-bold">2</span>
                         Certificate Auto-Provisioning
                     </h2>
@@ -209,7 +209,7 @@
                 <!-- 3. CIRCUIT BREAKER -->
                 <!-- ============================================================ -->
                 <div class="mb-16 ">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="circuit-breaker" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-400 text-sm font-bold">3</span>
                         Circuit Breaker
                     </h2>
@@ -394,7 +394,7 @@
                 <!-- 4. PROMETHEUS METRICS -->
                 <!-- ============================================================ -->
                 <div class="mb-16 ">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="metrics" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-400 text-sm font-bold">4</span>
                         Prometheus Metrics
                     </h2>
@@ -525,7 +525,7 @@
                 <!-- WORKER PRIVILEGE DROPPING -->
                 <!-- ============================================================ -->
                 <div class="mb-16 ">
-                    <h2 class="text-xl font-bold text-white mb-2 flex items-center gap-2">
+                    <h2 id="privilege-dropping" class="text-xl font-bold text-white mb-2 flex items-center gap-2">
                         <span class="text-emerald-400">#</span> Worker Privilege Dropping
                     </h2>
                     <p class="text-gray-400 mb-6">By default, app workers inherit the same privileges as the Soli Proxy process. If you run the proxy as root (to bind ports 80/443), all workers also run as root. This is a security risk — a compromised app gives attackers full system access.</p>
@@ -579,7 +579,7 @@
                 <!-- SECURITY HARDENING -->
                 <!-- ============================================================ -->
                 <div class="mb-16 ">
-                    <h2 class="text-xl font-bold text-white mb-2 flex items-center gap-2">
+                    <h2 id="hardening" class="text-xl font-bold text-white mb-2 flex items-center gap-2">
                         <span class="text-emerald-400">#</span> Security Hardening
                     </h2>
                     <p class="text-gray-400 mb-6">Soli Proxy includes several built-in protections against common attacks. These are configurable via config.toml.</p>
@@ -669,6 +669,22 @@
                                     <li><code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">req.client_ip</code> is the client as the proxy decided it: the connecting address, never a header an untrusted client sent. Behind a CDN or load balancer, list it in <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">[server] trusted_proxies</code> (or use PROXY protocol), or that address is the balancer's for every client.</li>
                                 </ul>
                             </div>
+                        </div>
+
+                        <!-- Static Site Hardening -->
+                        <div id="static-site-security" class="rounded-xl border border-white/10 bg-gray-900/60 p-6" style="scroll-margin-top: 6rem">
+                            <h3 class="text-white font-semibold mb-3 flex items-center gap-2">
+                                <svg class="w-4 h-4 text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>
+                                Static Site Hardening (<code class="text-emerald-300 text-xs bg-emerald-500/10 px-1.5 py-0.5 rounded">[static]</code>)
+                            </h3>
+                            <p class="text-gray-400 text-sm mb-4">Sites served directly from disk via <a href="/docs/apps#static-sites" class="text-emerald-400 hover:text-emerald-300 underline underline-offset-2"><code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">[static]</code></a> enforce authentication, path confinement, and Markdown sanitization before touching the filesystem or returning HTML:</p>
+                            <ul class="text-sm text-gray-400 space-y-2 list-disc list-inside">
+                                <li><strong class="text-white">Auth first:</strong> <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">[auth]</code> (Basic and forward) runs before any file I/O and before WebSocket <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">405</code> rejection. Authenticated responses send <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">Cache-Control: private, max-age=0, must-revalidate</code>.</li>
+                                <li><strong class="text-white">Path validation:</strong> Paths are percent-decoded (<code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">%XX</code>) before checking. NUL bytes, control characters, encoded slashes/backslashes, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">.</code> / <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">..</code>, hidden files and directories, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">app.infos</code>, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">layout</code> (when inside <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">root</code>), and <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">maintenance.flag</code> / <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">error_pages/</code> (when <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">root = "."</code>) are refused. Files are opened with <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">O_NONBLOCK</code> and verified as regular files so a FIFO can never hang a worker.</li>
+                                <li><strong class="text-white">Symlink confinement:</strong> In single-tenant mode, symlinks are followed only while resolving inside <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">root</code> (and <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">layout</code> inside the site directory). In multi-tenant mode, only the operator's <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">sites/&lt;domain&gt;</code> directory symlink is followed; every subsequent component is traversed with <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">openat(..., O_NOFOLLOW)</code>.</li>
+                                <li><strong class="text-white">No open redirects:</strong> Directory trailing-slash <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">301</code> redirects rebuild <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">Location</code> strictly from validated percent-encoded segments with a single leading <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">/</code>, preventing protocol-relative redirects such as <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">//evil.com</code>.</li>
+                                <li><strong class="text-white">Markdown sanitization &amp; caps:</strong> Link and image URLs allow only relative paths or <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">http</code>, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">https</code>, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">mailto</code>, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">tel</code> after stripping ASCII whitespace and control characters. Multi-tenant mode escapes raw HTML blocks and inline HTML as text. Layout placeholders <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">{{title}}</code>, <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">{{host}}</code>, and <code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">{{app}}</code> are HTML-escaped in a single pass. Resource caps: 1&nbsp;MiB source, 4&nbsp;MiB HTML, 64&nbsp;KiB layout, 4 concurrent renders (<code class="text-emerald-300 text-xs bg-emerald-500/10 px-1 rounded">soli-md-0..3</code>), and 8&nbsp;MiB LRU cache.</li>
+                            </ul>
                         </div>
 
                         <!-- Connection Security Note -->

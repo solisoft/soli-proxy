@@ -1,0 +1,515 @@
+{
+  "entries": [
+    {
+      "title": "Getting Started",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/getting-started",
+      "description": "Install Soli Proxy, write a proxy.conf, configure config.toml, and run the binary.",
+      "keywords": ["install", "quickstart", "setup", "start"]
+    },
+    {
+      "title": "Installation",
+      "type": "page",
+      "category": "Getting Started",
+      "path": "/docs/getting-started#installation",
+      "signature": "install.sh · cargo build --release",
+      "description": "Install pre-built binaries for Linux/macOS or compile from source with Rust.",
+      "keywords": ["install", "download", "build", "cargo", "rust"]
+    },
+    {
+      "title": "CLI Commands",
+      "type": "command",
+      "category": "Getting Started",
+      "path": "/docs/getting-started#cli-usage",
+      "signature": "soli-proxy [-c <conf>] [-d] [--dev] [--sites-dir <DIR>]",
+      "description": "Run in foreground, daemon mode, dev mode, or with custom config and sites directories.",
+      "keywords": ["cli", "flags", "daemon", "conf", "sites-dir", "watch"]
+    },
+    {
+      "title": "Subcommands",
+      "type": "command",
+      "category": "Getting Started",
+      "path": "/docs/getting-started#subcommands",
+      "signature": "deploy · restart · stop · logs · tui · update",
+      "description": "Manage apps, inspect the live terminal UI, and update the soli-proxy binary.",
+      "keywords": ["deploy", "restart", "stop", "logs", "tui", "update", "sleep", "check"]
+    },
+    {
+      "title": "Apps & app.infos",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/apps#app-infos",
+      "signature": "sites/<domain>/app.infos",
+      "description": "Manifest reference for managed apps, domains, auth, Docker, static sites, and per-environment overrides.",
+      "keywords": ["app.infos", "apps", "hosting", "manifest", "sites", "domain", "domains", "redirect_from"]
+    },
+    {
+      "title": "Static sites",
+      "type": "config",
+      "category": "Apps",
+      "path": "/docs/apps#static-sites",
+      "signature": "[static] root · markdown · layout",
+      "description": "Serve HTML, assets, and on-demand Markdown directly from disk with no backend process, port, health check, or sleep cycle.",
+      "keywords": ["static", "markdown", "pulldown-cmark", "html", "layout", "soli-md", "etag", "range", "304", "405"]
+    },
+    {
+      "title": "Scale to zero",
+      "type": "config",
+      "category": "Apps",
+      "path": "/docs/apps#scale-to-zero",
+      "signature": "idle_timeout = 300",
+      "description": "Put idle apps to sleep and wake them on the next request. Default 300s (3600s under --dev); 0 keeps an app running.",
+      "keywords": ["sleep", "wake", "idle_timeout", "scale to zero", "reaper"]
+    },
+    {
+      "title": "Per-environment settings",
+      "type": "config",
+      "category": "Apps",
+      "path": "/docs/apps#per-environment",
+      "signature": "[development] · [production]",
+      "description": "Fold environment-specific overrides key by key over app.infos depending on --dev.",
+      "keywords": ["development", "production", "dev", "overlay", "env"]
+    },
+    {
+      "title": "Pinning the Soli version",
+      "type": "config",
+      "category": "Apps",
+      "path": "/docs/apps#soli-version",
+      "signature": "soli_version = \"=2.36.4\"",
+      "description": "Pin each native Soli app to an exact or minimum runtime in its own soli.toml.",
+      "keywords": ["soli_version", "soli.toml", "pin", "SOLI_NO_PIN", "runtime"]
+    },
+    {
+      "title": "Auto-Discovery",
+      "type": "page",
+      "category": "Apps",
+      "path": "/docs/apps#auto-discovery",
+      "description": "Automatically scan sites/, allocate blue/green ports, start apps, register routes, and issue certificates.",
+      "keywords": ["discovery", "watcher", "inotify", "ports.lock", "sites"]
+    },
+    {
+      "title": "Blue-Green Deployment",
+      "type": "page",
+      "category": "Apps",
+      "path": "/docs/apps#blue-green",
+      "description": "Start the new version on the inactive slot, poll health, switch routing, then drain the old slot.",
+      "keywords": ["blue-green", "deploy", "rollback", "drain_delay", "graceful_timeout", "slot"]
+    },
+    {
+      "title": "Dev Mode",
+      "type": "page",
+      "category": "Apps",
+      "path": "/docs/apps#dev-mode",
+      "signature": "soli-proxy --dev",
+      "description": "Automatic .test domain aliases and --dev flag for managed apps.",
+      "keywords": ["dev", "test", "alias", "local"]
+    },
+    {
+      "title": "WebSocket Support",
+      "type": "page",
+      "category": "Apps",
+      "path": "/docs/apps#websockets",
+      "description": "Bidirectional WebSocket tunneling on HTTP and HTTPS with connection-limit accounting.",
+      "keywords": ["websocket", "ws", "wss", "upgrade", "tunnel"]
+    },
+    {
+      "title": "Docker App Hosting",
+      "type": "config",
+      "category": "Apps",
+      "path": "/docs/apps#docker",
+      "signature": "docker_image · docker_options · docker_network",
+      "description": "Run apps in Docker containers with blue-green slots and isolated multi-tenant networks.",
+      "keywords": ["docker", "container", "docker_image", "docker_options", "docker_network"]
+    },
+    {
+      "title": "Automatic TLS Certificates",
+      "type": "page",
+      "category": "Apps",
+      "path": "/docs/apps#tls-certificates",
+      "description": "Automatic Let's Encrypt issuance and renewal for discovered app domains.",
+      "keywords": ["tls", "ssl", "acme", "letsencrypt", "https", "certificate"]
+    },
+    {
+      "title": "App CLI Commands",
+      "type": "command",
+      "category": "Apps",
+      "path": "/docs/apps#cli-commands",
+      "signature": "soli-proxy deploy|restart|stop|logs <app>",
+      "description": "Control managed apps from the command line while the proxy runs.",
+      "keywords": ["deploy", "restart", "stop", "logs", "cli"]
+    },
+    {
+      "title": "Configuration",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/configuration",
+      "description": "Complete reference for proxy.conf routing rules, config.toml server settings, and hot reloading.",
+      "keywords": ["config", "configuration", "proxy.conf", "config.toml"]
+    },
+    {
+      "title": "Routing Rules (proxy.conf)",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#proxy-conf",
+      "signature": "example.com -> http://backend:8080",
+      "description": "Domain, path-prefix, regex, redirect, and multi-backend routing syntax.",
+      "keywords": ["proxy.conf", "routing", "rules", "rewrite", "targets"]
+    },
+    {
+      "title": "Redirect Rules",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#redirect-rules",
+      "signature": "old.example.com -> redirect://new.example.com",
+      "description": "Return 301 Moved Permanently preserving path and query string over TLS.",
+      "keywords": ["redirect", "301", "redirect://", "canonical"]
+    },
+    {
+      "title": "Regex Rules",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#regex-rules",
+      "signature": "~^/users/(\\d+)$ -> http://svc:8080/users/$1",
+      "description": "Regular-expression path matching with numbered and named capture substitutions.",
+      "keywords": ["regex", "capture", "pattern"]
+    },
+    {
+      "title": "Load Balancing",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#load-balancing",
+      "signature": "@lb:round-robin · @lb:weighted · @lb:failover",
+      "description": "Distribute traffic across multiple targets with weights, draining (weight:0), and failover.",
+      "keywords": ["load balancing", "lb", "weight", "weighted", "failover", "round-robin"]
+    },
+    {
+      "title": "Upstream Protocols, TLS & Timeouts",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#upstream-protocols",
+      "signature": "h2c:// · unix: · @h2 · @tls_ca · @tls_sni · @tls_client_cert · @timeout · @retries",
+      "description": "Configure HTTP/2, gRPC, Unix sockets, custom CAs, mTLS, retries, and per-route timeouts.",
+      "keywords": ["h2c", "grpc", "unix", "socket", "mtls", "tls_ca", "tls_sni", "tls_insecure", "timeout", "connect_timeout", "retries", "health"]
+    },
+    {
+      "title": "HTTP Basic Auth",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#basic-auth",
+      "signature": "@auth:user:hash · @noauth:/hooks/*",
+      "description": "Protect routes with bcrypt-hashed HTTP Basic Auth and path exemptions.",
+      "keywords": ["auth", "basic auth", "bcrypt", "noauth", "hash-password", "password"]
+    },
+    {
+      "title": "Forward Authentication",
+      "type": "directive",
+      "category": "Configuration",
+      "path": "/docs/configuration#forward-auth",
+      "signature": "@forward_auth:url · [auth] forward",
+      "description": "Delegate authentication to oauth2-proxy, Authelia, or Authentik before proxying or serving static files.",
+      "keywords": ["forward_auth", "sso", "oauth2-proxy", "authelia", "authentik", "forward_headers"]
+    },
+    {
+      "title": "[server]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#server",
+      "signature": "bind · https_port · worker_threads · trusted_proxies",
+      "description": "Listener ports, worker threads, trusted proxies, real IP header, and PROXY protocol settings.",
+      "keywords": ["server", "bind", "https_port", "worker_threads", "trusted_proxies", "proxy_protocol"]
+    },
+    {
+      "title": "[tls]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#tls",
+      "signature": "mode = \"auto\" | \"letsencrypt\"",
+      "description": "TLS mode, certificate cache directory, and minimum TLS protocol version.",
+      "keywords": ["tls", "ssl", "cache_dir", "min_version", "https"]
+    },
+    {
+      "title": "[letsencrypt]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#letsencrypt",
+      "signature": "staging · email · terms_agreed",
+      "description": "Automatic ACME HTTP-01 certificate issuance and renewal configuration.",
+      "keywords": ["letsencrypt", "acme", "email", "staging", "certificates"]
+    },
+    {
+      "title": "[admin]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#admin",
+      "signature": "enabled · bind · api_key",
+      "description": "Enable and bind the REST Admin API with API key or Basic Auth.",
+      "keywords": ["admin", "api_key", "bind", "dashboard"]
+    },
+    {
+      "title": "[circuit_breaker]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#circuit-breaker",
+      "signature": "failure_threshold · recovery_timeout_secs · success_threshold",
+      "description": "Stop sending traffic to failing backends and probe them back to health.",
+      "keywords": ["circuit breaker", "failure_threshold", "recovery_timeout_secs", "503"]
+    },
+    {
+      "title": "[upstream]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#upstream",
+      "signature": "retries · retry_on · try_duration · connect_timeout",
+      "description": "Global upstream retry policy and timeouts.",
+      "keywords": ["upstream", "retries", "retry_on", "connect_timeout"]
+    },
+    {
+      "title": "[health_checks]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#health-checks",
+      "signature": "default_path · interval · timeout · unhealthy_threshold",
+      "description": "Active background health probes for proxy.conf targets.",
+      "keywords": ["health", "health_checks", "probe", "healthz", "interval"]
+    },
+    {
+      "title": "[scripting]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#scripting",
+      "signature": "enabled · scripts_dir · hook_timeout_ms · exposed_env",
+      "description": "Configure the embedded Lua 5.4 scripting engine and timeouts.",
+      "keywords": ["scripting", "lua", "scripts_dir", "hook_timeout_ms", "exposed_env"]
+    },
+    {
+      "title": "[logging]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#logging",
+      "signature": "level · format · output · max_size · access_log",
+      "description": "Structured JSON/text logging, file rotation, and per-request access logs.",
+      "keywords": ["logging", "logs", "access_log", "rotation", "json", "combined"]
+    },
+    {
+      "title": "[limits]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#limits",
+      "signature": "max_connections · max_connections_per_ip · max_request_size · request_timeout",
+      "description": "Connection caps, slowloris/keep-alive bounds, body limits, and WebSocket timeouts.",
+      "keywords": ["limits", "max_connections", "max_request_size", "keep_alive_timeout", "request_timeout", "slowloris"]
+    },
+    {
+      "title": "[rate_limiting]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#rate-limiting",
+      "signature": "requests_per_second · burst_size",
+      "description": "Per-client token-bucket rate limiting with separate buckets per app.",
+      "keywords": ["rate limit", "rate_limiting", "token_bucket", "burst", "429"]
+    },
+    {
+      "title": "[apps]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#apps",
+      "signature": "idle_timeout · stop_on_shutdown",
+      "description": "Global defaults for managed apps including scale-to-zero and shutdown behavior.",
+      "keywords": ["apps", "idle_timeout", "stop_on_shutdown", "multi_tenant"]
+    },
+    {
+      "title": "[compression]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#compression",
+      "signature": "algorithms = [\"zstd\", \"br\", \"gzip\"]",
+      "description": "Streamed zstd, brotli, and gzip compression (off by default, configurable per route or app).",
+      "keywords": ["compression", "gzip", "brotli", "zstd", "compress", "etag"]
+    },
+    {
+      "title": "[error_pages]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#error-pages",
+      "signature": "dir · intercept_upstream_errors",
+      "description": "Custom global and per-site HTML error pages for proxy-generated statuses and static 404s.",
+      "keywords": ["error_pages", "404", "502", "503", "template"]
+    },
+    {
+      "title": "[maintenance]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#maintenance",
+      "signature": "retry_after · allow_ips · allow_paths · language",
+      "description": "Global or per-app 503 maintenance windows via CLI, TUI, Admin API, or maintenance.flag.",
+      "keywords": ["maintenance", "maintenance.flag", "503", "retry_after"]
+    },
+    {
+      "title": "[bots]",
+      "type": "config",
+      "category": "config.toml",
+      "path": "/docs/configuration#bots",
+      "signature": "block_agents · traps · max_404_per_minute · ban_secs",
+      "description": "Block AI/SEO/scanner user agents and ban clients hitting trap paths or excessive 404s.",
+      "keywords": ["bots", "crawler", "ai-training", "scanners", "traps", "ban", "403"]
+    },
+    {
+      "title": "Hot Reloading",
+      "type": "page",
+      "category": "Configuration",
+      "path": "/docs/configuration#hot-reloading",
+      "signature": "SIGUSR1 · POST /api/v1/reload · file watcher",
+      "description": "Reload proxy.conf and config.toml atomically without dropping active connections.",
+      "keywords": ["reload", "sigusr1", "hot reload", "zero downtime"]
+    },
+    {
+      "title": "Dev HTTPS & .test",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/dev-https",
+      "signature": "mkcert · _wildcard.<parent>.cert.pem",
+      "description": "Trusted local HTTPS on .test domains with mkcert and dnsmasq.",
+      "keywords": ["mkcert", "dev", "https", "wildcard", "dnsmasq", "test"]
+    },
+    {
+      "title": "Admin API",
+      "type": "endpoint",
+      "category": "Docs",
+      "path": "/docs/admin-api",
+      "signature": "http://127.0.0.1:9090/api/v1/",
+      "description": "REST API for runtime routes, apps, deploys, maintenance, bot bans, metrics, and cluster pushes.",
+      "keywords": ["admin api", "rest", "api", "endpoints", "x-api-key"]
+    },
+    {
+      "title": "Admin API App Management",
+      "type": "endpoint",
+      "category": "Admin API",
+      "path": "/docs/admin-api#apps",
+      "signature": "/api/v1/apps/{name}/{deploy|restart|rollback|stop|sleep|maintenance}",
+      "description": "Manage discovered apps at runtime (returns 409 Conflict for lifecycle actions on [static] sites).",
+      "keywords": ["deploy", "restart", "rollback", "stop", "sleep", "409", "static", "maintenance"]
+    },
+    {
+      "title": "Metrics, Aliases & Cluster API",
+      "type": "endpoint",
+      "category": "Admin API",
+      "path": "/docs/admin-api#metrics-cluster",
+      "signature": "/api/v1/app-metrics · /api/v1/events/apps · /api/v1/routing-table",
+      "description": "Per-app traffic metrics, SSE lifecycle stream, aliases, cert reload, and cluster routing table.",
+      "keywords": ["metrics", "sse", "events", "aliases", "certs", "routing-table", "acme-challenges"]
+    },
+    {
+      "title": "Lua Scripting",
+      "type": "hook",
+      "category": "Docs",
+      "path": "/docs/scripting",
+      "description": "Extend Soli Proxy with embedded Lua 5.4 hooks for auth, routing, rewriting, and logging.",
+      "keywords": ["lua", "scripting", "hooks", "middleware"]
+    },
+    {
+      "title": "on_request",
+      "type": "hook",
+      "category": "Scripting",
+      "path": "/docs/scripting#on-request",
+      "signature": "function on_request(req)",
+      "description": "Inspect headers, set request modifications, or deny a request early.",
+      "keywords": ["on_request", "lua", "deny", "auth", "headers"]
+    },
+    {
+      "title": "on_route",
+      "type": "hook",
+      "category": "Scripting",
+      "path": "/docs/scripting#on-route",
+      "signature": "function on_route(req)",
+      "description": "Dynamically override the upstream target URL for a request.",
+      "keywords": ["on_route", "lua", "routing", "target"]
+    },
+    {
+      "title": "on_response",
+      "type": "hook",
+      "category": "Scripting",
+      "path": "/docs/scripting#on-response",
+      "signature": "function on_response(mods)",
+      "description": "Add/remove response headers or replace response bodies (runs on static responses too).",
+      "keywords": ["on_response", "lua", "headers", "replace_body", "cors"]
+    },
+    {
+      "title": "on_request_end",
+      "type": "hook",
+      "category": "Scripting",
+      "path": "/docs/scripting#on-request-end",
+      "signature": "function on_request_end(info)",
+      "description": "Log completed requests with status and timing after the response finishes.",
+      "keywords": ["on_request_end", "lua", "logging", "telemetry"]
+    },
+    {
+      "title": "TLS & Security",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/security",
+      "description": "TLS modes, certificate provisioning, circuit breakers, Prometheus metrics, and hardening.",
+      "keywords": ["security", "tls", "certificates", "hardening"]
+    },
+    {
+      "title": "Static Site Hardening",
+      "type": "config",
+      "category": "Security",
+      "path": "/docs/security#static-site-security",
+      "signature": "O_NONBLOCK · O_NOFOLLOW · URL allowlist",
+      "description": "Auth-first enforcement, path confinement, symlink rules, open-redirect prevention, and Markdown sanitization.",
+      "keywords": ["static", "security", "nofollow", "nonblock", "symlink", "xss", "open redirect", "multi_tenant", "markdown"]
+    },
+    {
+      "title": "Prometheus Metrics",
+      "type": "page",
+      "category": "Security",
+      "path": "/docs/security#metrics",
+      "signature": "GET /metrics",
+      "description": "Built-in Prometheus metrics endpoint for requests, latency, bytes, TLS connections, and status codes.",
+      "keywords": ["prometheus", "metrics", "grafana", "scrape"]
+    },
+    {
+      "title": "Deployment",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/deployment",
+      "description": "Run Soli Proxy in Docker, Docker Compose, daemon mode, or systemd with socket activation.",
+      "keywords": ["deployment", "docker", "compose", "systemd", "daemon", "socket", "setcap"]
+    },
+    {
+      "title": "Performance Benchmarks",
+      "type": "page",
+      "category": "Docs",
+      "path": "/docs/benchmark",
+      "description": "End-to-end throughput, [static] oha benchmarks, memory footprint, and Criterion micro-benchmarks.",
+      "keywords": ["benchmark", "performance", "latency", "throughput", "oha", "criterion", "httptest"]
+    },
+    {
+      "title": "Static Sites Throughput",
+      "type": "page",
+      "category": "Benchmark",
+      "path": "/docs/benchmark#static-sites",
+      "signature": "ok.txt 166k req/s · ok.md 298k req/s · HTML 4 KiB 157k req/s",
+      "description": "Measured oha throughput and latency for disk streaming and cached/cold Markdown rendering.",
+      "keywords": ["static", "benchmark", "oha", "ok.txt", "ok.md", "markdown", "throughput"]
+    },
+    {
+      "title": "Static Sites Memory Footprint",
+      "type": "page",
+      "category": "Benchmark",
+      "path": "/docs/benchmark#static-memory",
+      "signature": "soli-md-0..3 · smaps_rollup",
+      "description": "Individual PSS/Anon impact of HTML-only, Markdown-only, and combined workloads.",
+      "keywords": ["memory", "pss", "rss", "anon", "arena", "soli-md", "static", "markdown"]
+    },
+    {
+      "title": "Changelog",
+      "type": "changelog",
+      "category": "Project",
+      "path": "/changelog",
+      "description": "Release history for soli-proxy across Linux and macOS.",
+      "keywords": ["changelog", "releases", "versions", "history"]
+    }
+  ]
+}

@@ -51,7 +51,7 @@
                 <!-- PROXY.CONF ROUTING RULES -->
                 <!-- ============================================================ -->
                 <div class="mb-16 " style="transition-delay: 100ms;">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="proxy-conf" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="w-8 h-8 rounded-lg bg-emerald-500/10 flex items-center justify-center text-emerald-400 text-sm font-mono">1</span>
                         Routing Rules &mdash; proxy.conf
                     </h2>
@@ -100,7 +100,7 @@
 
                     <!-- Redirect rules -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">Redirect Rules</h3>
+                        <h3 id="redirect-rules" class="text-lg font-semibold text-white mb-3">Redirect Rules</h3>
                         <p class="text-gray-400 text-sm mb-3">Use a <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">redirect://</code> target to answer with a <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">301 Moved Permanently</code> instead of proxying &mdash; typically to move a site to a new canonical domain. The request path and query string are preserved on the new origin, and the destination is always <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">https://</code>. WebSocket upgrade attempts receive the same 301. ACME certificates are still issued for the source domain, so the redirect itself is served over TLS.</p>
                         <div class="code-window rounded-xl bg-gray-900 border border-white/10 overflow-hidden">
                             <div class="flex items-center justify-between px-4 py-2 bg-white/5 border-b border-white/5">
@@ -162,7 +162,7 @@
 
                     <!-- Regex rules -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">Regex Rules</h3>
+                        <h3 id="regex-rules" class="text-lg font-semibold text-white mb-3">Regex Rules</h3>
                         <p class="text-gray-400 text-sm mb-3">Prefix the source with <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">~</code> to use a regular expression. The regex is matched against the full request path.</p>
                         <div class="code-window rounded-xl bg-gray-900 border border-white/10 overflow-hidden">
                             <div class="flex items-center justify-between px-4 py-2 bg-white/5 border-b border-white/05">
@@ -227,7 +227,7 @@
 
                     <!-- Multi-backend -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">Multi-Backend (Load Balancing)</h3>
+                        <h3 id="load-balancing" class="text-lg font-semibold text-white mb-3">Multi-Backend (Load Balancing)</h3>
                         <p class="text-gray-400 text-sm mb-3">Specify multiple backends separated by commas. Use backslash <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">\</code> at the end of a line to continue on the next line. Traffic is distributed across all targets.</p>
                         <div class="code-window rounded-xl bg-gray-900 border border-white/10 overflow-hidden">
                             <div class="flex items-center justify-between px-4 py-2 bg-white/5 border-b border-white/5">
@@ -267,7 +267,7 @@
 
                     <!-- Upstream options -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">Upstream Protocols, TLS and Timeouts</h3>
+                        <h3 id="upstream-protocols" class="text-lg font-semibold text-white mb-3">Upstream Protocols, TLS and Timeouts</h3>
                         <p class="text-gray-400 text-sm mb-3">Besides <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">http://</code> and <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">https://</code>, a target may be <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">h2c://host:port</code> (HTTP/2 with prior knowledge, for gRPC) or <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">unix:/absolute/path.sock</code> (a Unix socket; requests keep the client's <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Host</code> and are sent with the path the rule resolves, WebSocket upgrades included). <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@h2</code> makes a whole rule speak HTTP/2: ALPN <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">h2</code> to <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">https://</code> targets, prior knowledge to cleartext and socket ones. gRPC works end to end: <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">TE: trailers</code> reaches the upstream (every other <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">TE</code> value is dropped, and HTTP/1.1 upstreams get none) and response trailers reach the client &mdash; over HTTP/2, or over HTTP/1.1 when the upstream announces them in <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Trailer</code>. On an HTTP/2 upstream the client's <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Host</code> travels as <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">X-Forwarded-Host</code>, since <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Host</code> may not contradict <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">:authority</code>.</p>
                         <p class="text-gray-400 text-sm mb-3"><code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@tls_ca:/path/ca.pem</code> trusts that CA bundle <em>instead of</em> the public roots, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@tls_sni:name</code> sends that name as SNI and verifies the certificate against it (for targets addressed by IP), and <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@tls_client_cert:/cert.pem,/key.pem</code> presents a client certificate (mTLS). <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@tls_insecure</code> skips certificate verification entirely &mdash; anyone on the network path can then read and alter the traffic; the proxy logs a warning each time it loads such a rule. Files are read when the configuration loads: a missing or invalid one is a load error (a route saved through the admin API is then refused and nothing is written). Each must be a regular file of at most 1 MiB; the error names the file, and the reason goes to the log only, so the admin API cannot be used to probe the filesystem. Paths cannot hold whitespace or control characters. Rules with the same options share one client and its connection pool, and WebSocket upgrades to the rule's <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">https://</code> target use the same TLS settings (over HTTP/1.1, whatever <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@h2</code> says).</p>
                         <p class="text-gray-400 text-sm mb-3"><code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@timeout:120s</code> replaces <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">[limits] request_timeout</code> (time to the response headers) for the rule; <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@connect_timeout:2s</code> replaces the 5&nbsp;s connect timeout. Durations take a unit: <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">500ms</code>, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">2s</code>, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">5m</code>.</p>
@@ -341,7 +341,7 @@
 
                     <!-- Basic Auth -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">HTTP Basic Auth</h3>
+                        <h3 id="basic-auth" class="text-lg font-semibold text-white mb-3">HTTP Basic Auth</h3>
                         <p class="text-gray-400 text-sm mb-3">Append <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@auth:user:hash</code> to protect a route with HTTP Basic Auth. Repeat it for several accounts. Generate the bcrypt hash with the <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">hash-password</code> binary shipped next to <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">soli-proxy</code>. Only bcrypt hashes at cost 4 to 13 are accepted; an entry outside that range is a load error: fatal at startup, and on a reload the previous configuration stays in force. bcrypt runs on a bounded pool off the request workers: a credential check waits up to 10&nbsp;s for a slot, and once 16 checks per slot are already queued a new one is answered <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">503</code> with <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Retry-After</code>, and successes are remembered for five minutes.</p>
                         <p class="text-gray-400 text-sm mb-3"><code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@noauth:</code> lists request paths served <em>without</em> credentials on an otherwise protected route &mdash; the escape hatch for machine-to-machine callers such as a Stripe webhook or a health probe. Entries are comma-separated and each is either an exact path (<code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/webhooks/stripe</code>) or a prefix ending in <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">*</code> (<code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/hooks/*</code>, which also matches the bare <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/hooks</code>). Paths are matched before any prefix stripping, in the same canonical form rules are matched in (see below). <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@noauth</code> without <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@auth</code> or <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@forward_auth:</code> does nothing; with both, it skips both.</p>
                         <p class="text-gray-400 text-sm mb-3">Rules &mdash; and their <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@auth</code> / <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@noauth</code> &mdash; match a canonical form of the request path: percent-encoded unreserved characters (letters, digits, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">- . _ ~</code>) are decoded and runs of <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/</code> collapse to one, so <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">//admin/x</code> and <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/%61dmin/x</code> meet an <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/admin/*</code> rule exactly as <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">/admin/x</code> does. Reserved characters stay encoded and case is not folded. The backend still receives the path as sent (a prefix rule strips its prefix from the canonical form).</p>
@@ -369,7 +369,7 @@
 
                     <!-- Forward Auth -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">Forward Authentication</h3>
+                        <h3 id="forward-auth" class="text-lg font-semibold text-white mb-3">Forward Authentication</h3>
                         <p class="text-gray-400 text-sm mb-3"><code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@forward_auth:URL</code> lets one SSO service &mdash; oauth2-proxy, Authelia, Authentik, a Soli app &mdash; gate any route, the way Traefik's ForwardAuth, nginx's <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">auth_request</code> and Caddy's <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">forward_auth</code> do. Before proxying, the proxy sends the auth service a body-less <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">GET</code> to that URL carrying the client's <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Cookie</code>, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Authorization</code>, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">Accept</code>, <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">User-Agent</code> and <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">X-Requested-With</code>, the proxy's own <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">X-Forwarded-For</code>/<code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">-Proto</code>/<code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">-Host</code>, and <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">X-Forwarded-Method</code> / <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">X-Forwarded-Uri</code> describing the request.</p>
                         <ul class="text-gray-400 text-sm mb-3 space-y-1 list-disc ml-5">
                             <li><strong class="text-white">2xx</strong>: the request goes through. The headers named in <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">@forward_auth_headers:A,B</code> are copied from the answer onto the upstream request.</li>
@@ -419,7 +419,7 @@
 
                     <!-- Global scripts -->
                     <div class="mb-8 ml-11">
-                        <h3 class="text-lg font-semibold text-white mb-3">Global Scripts</h3>
+                        <h3 id="global-scripts" class="text-lg font-semibold text-white mb-3">Global Scripts</h3>
                         <p class="text-gray-400 text-sm mb-3">The <code class="text-cyan-300 text-xs bg-cyan-500/10 px-1.5 py-0.5 rounded">[global]</code> directive applies Lua scripts to every request, regardless of the matched route.</p>
                         <div class="code-window rounded-xl bg-gray-900 border border-white/10 overflow-hidden">
                             <div class="flex items-center justify-between px-4 py-2 bg-white/5 border-b border-white/5">
@@ -518,7 +518,7 @@
                 <!-- CONFIG.TOML REFERENCE -->
                 <!-- ============================================================ -->
                 <div class="mb-16 " style="transition-delay: 200ms;">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="config-toml" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="w-8 h-8 rounded-lg bg-emerald-500/10 flex items-center justify-center text-emerald-400 text-sm font-mono">2</span>
                         Server Settings &mdash; config.toml
                     </h2>
@@ -527,7 +527,7 @@
                     </p>
 
                     <!-- [server] -->
-                    <div class="mb-8 ml-11">
+                    <div id="server" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[server]</span>
                         </h3>
@@ -575,7 +575,7 @@
                     </div>
 
                     <!-- [tls] -->
-                    <div class="mb-8 ml-11">
+                    <div id="tls" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[tls]</span>
                         </h3>
@@ -618,7 +618,7 @@
                     </div>
 
                     <!-- [letsencrypt] -->
-                    <div class="mb-8 ml-11">
+                    <div id="letsencrypt" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[letsencrypt]</span>
                         </h3>
@@ -654,7 +654,7 @@
                     </div>
 
                     <!-- [admin] -->
-                    <div class="mb-8 ml-11">
+                    <div id="admin" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[admin]</span>
                         </h3>
@@ -690,7 +690,7 @@
                     </div>
 
                     <!-- [circuit_breaker] -->
-                    <div class="mb-8 ml-11">
+                    <div id="circuit-breaker" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[circuit_breaker]</span>
                         </h3>
@@ -728,7 +728,7 @@
                     </div>
 
                     <!-- [upstream] -->
-                    <div class="mb-8 ml-11">
+                    <div id="upstream" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[upstream]</span>
                         </h3>
@@ -764,7 +764,7 @@
                     </div>
 
                     <!-- [health_checks] -->
-                    <div class="mb-8 ml-11">
+                    <div id="health-checks" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[health_checks]</span>
                         </h3>
@@ -804,7 +804,7 @@
                     </div>
 
                     <!-- [scripting] -->
-                    <div class="mb-8 ml-11">
+                    <div id="scripting" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[scripting]</span>
                         </h3>
@@ -842,7 +842,7 @@
                     </div>
 
                     <!-- [logging] -->
-                    <div class="mb-8 ml-11">
+                    <div id="logging" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[logging]</span>
                         </h3>
@@ -888,7 +888,7 @@
                     </div>
 
                     <!-- [limits] -->
-                    <div class="mb-8 ml-11">
+                    <div id="limits" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[limits]</span>
                         </h3>
@@ -934,7 +934,7 @@
                     </div>
 
                     <!-- [rate_limiting] -->
-                    <div class="mb-8 ml-11">
+                    <div id="rate-limiting" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[rate_limiting]</span>
                         </h3>
@@ -1006,7 +1006,7 @@
                     </div>
 
                     <!-- [compression] -->
-                    <div class="mb-8 ml-11">
+                    <div id="compression" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[compression]</span>
                         </h3>
@@ -1051,7 +1051,7 @@
                     </div>
 
                     <!-- [error_pages] -->
-                    <div class="mb-8 ml-11">
+                    <div id="error-pages" class="mb-8 ml-11">
                         <h3 class="text-lg font-semibold text-white mb-1 flex items-center gap-2">
                             <span class="text-emerald-400 font-mono text-sm">[error_pages]</span>
                         </h3>
@@ -1237,7 +1237,7 @@
                 <!-- HOT RELOADING -->
                 <!-- ============================================================ -->
                 <div class="mb-16 " style="transition-delay: 300ms;">
-                    <h2 class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
+                    <h2 id="hot-reloading" class="text-2xl font-bold text-white mb-2 flex items-center gap-3">
                         <span class="w-8 h-8 rounded-lg bg-emerald-500/10 flex items-center justify-center text-emerald-400 text-sm font-mono">3</span>
                         Hot Reloading
                     </h2>
