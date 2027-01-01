@@ -261,6 +261,10 @@ pub struct AppConfig {
     /// own. `PORT` and `WORKERS` are the proxy's and cannot be set here.
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// `[static]`: serve HTML and Markdown files directly from disk without
+    /// spawning a process or allocating a port.
+    #[serde(default, rename = "static")]
+    pub static_site: Option<crate::response::static_files::StaticSiteConfig>,
 }
 
 /// `[apps] systemd_scope` as the deployment manager takes it: the default
@@ -460,6 +464,7 @@ impl Default for AppConfig {
             cpus: None,
             tasks_max: None,
             env: std::collections::BTreeMap::new(),
+            static_site: None,
         }
     }
 }
@@ -487,7 +492,7 @@ const ENV_SECTIONS: [&str; 2] = ["development", "production"];
 ///
 /// `known_root_keys_match_app_config` fails if a field is added to
 /// `AppConfig` without being listed here.
-const KNOWN_ROOT_KEYS: [&str; 27] = [
+const KNOWN_ROOT_KEYS: [&str; 28] = [
     "name",
     "domain",
     "start_script",
@@ -515,6 +520,7 @@ const KNOWN_ROOT_KEYS: [&str; 27] = [
     "cpus",
     "tasks_max",
     "env",
+    "static",
 ];
 
 /// Parse an `app.infos`, folding in the overlay for the environment this proxy
@@ -745,9 +751,18 @@ pub struct AppInfo {
     /// Pages from `<site>/error_pages/`, read at discovery.
     #[serde(skip)]
     pub error_pages: Option<Arc<crate::response::error_pages::ErrorPages>>,
+    /// Loaded `[static]` site (validated root and optional layout template).
+    #[serde(skip)]
+    pub static_site: Option<Arc<crate::response::static_files::StaticSite>>,
 }
 
 impl AppInfo {
+    /// True when the site is configured with `[static]` and served directly
+    /// by the proxy without a backend process or port.
+    pub fn is_static(&self) -> bool {
+        self.config.static_site.is_some()
+    }
+
     /// Load an app from its site directory.
     ///
     /// `multi_tenant` means `app.infos` is tenant input: `name` and `domain`
@@ -864,8 +879,21 @@ impl AppInfo {
             }
         }
 
+        if config.static_site.is_some() {
+            if config.start_script.is_some() || config.docker_image.is_some() {
+                anyhow::bail!("[static] cannot be combined with start_script or docker_image");
+            }
+            config.health_check = None;
+            if config.domain.is_empty() {
+                config.domain = app_name.clone();
+            }
+        }
+
         // LuaOnBeans auto-detection: if no start_script and luaonbeans.org binary exists
-        if config.start_script.is_none() && path.join("luaonbeans.org").exists() {
+        if config.static_site.is_none()
+            && config.start_script.is_none()
+            && path.join("luaonbeans.org").exists()
+        {
             config.start_script = Some("./luaonbeans.org -D . -p $PORT -s".to_string());
             config.health_check = Some("/".to_string());
             if config.domain.is_empty() {
@@ -874,7 +902,8 @@ impl AppInfo {
         }
 
         // Soli auto-detection: if no start_script and app/models directory exists
-        if config.start_script.is_none()
+        if config.static_site.is_none()
+            && config.start_script.is_none()
             && path.join("app").exists()
             && path.join("app/models").exists()
         {
@@ -898,6 +927,16 @@ impl AppInfo {
             }
         }
         config.validate_extra_domains(folder_name, multi_tenant)?;
+
+        let static_site = match config.static_site.as_ref() {
+            Some(static_cfg) => Some(Arc::new(crate::response::static_files::StaticSite::load(
+                path,
+                static_cfg,
+                config.display_name.as_deref(),
+                !multi_tenant,
+            )?)),
+            None => None,
+        };
 
         Ok(Self {
             config,
@@ -923,6 +962,7 @@ impl AppInfo {
             // Presence is all that counts; a symlink is not followed.
             maintenance: std::fs::symlink_metadata(path.join(MAINTENANCE_FLAG)).is_ok(),
             error_pages: load_site_error_pages(path, folder_name, multi_tenant),
+            static_site,
         })
     }
 }
@@ -1202,6 +1242,9 @@ pub struct AppRoute {
     /// Set on a host of the app's `redirect_from`: answer with a redirect to
     /// this, never proxy (nor wake the app).
     pub redirect_to: Option<AppRedirect>,
+    /// Set for `[static]` sites: served straight from disk without a backend
+    /// process or port.
+    pub static_site: Option<Arc<crate::response::static_files::StaticSite>>,
     /// The app's idle clock (see `AppManager::touch`), shared by all of its
     /// hosts and across rebuilds: a request records itself with one store.
     activity: Arc<AppActivity>,
@@ -1385,6 +1428,33 @@ impl std::fmt::Debug for OpenRequest {
     }
 }
 
+/// Returned by lifecycle actions (`deploy`, `restart`, `stop`, `wake`,
+/// `put_to_sleep`) when called on a `[static]` site.
+#[derive(Debug)]
+pub struct StaticSiteError(pub String);
+
+impl std::fmt::Display for StaticSiteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaticSiteError {}
+
+/// A resolved request: either a proxied target (local app or cluster push) or
+/// a `[static]` site served straight from disk.
+#[derive(Debug, Clone)]
+pub enum ResolvedApp {
+    Proxy(AppTarget),
+    Static {
+        app: Arc<str>,
+        site: Arc<crate::response::static_files::StaticSite>,
+        auth: Option<Arc<AppAuth>>,
+        compress: Option<bool>,
+        open: OpenRequest,
+    },
+}
+
 /// A resolved request: where to send it, and — for the proxy's own apps —
 /// which app that is and the Basic Auth it requires.
 #[derive(Debug, Clone)]
@@ -1514,26 +1584,38 @@ fn build_routes(
     ordered.sort_by(|a, b| a.config.name.cmp(&b.config.name));
 
     // An entry per claimed host; an app's entries share its idle clock.
-    let mut entry = |app: &AppInfo, claim: Claim, redirect_to: Option<AppRedirect>| AppRoute {
-        app: Arc::from(app.config.name.as_str()),
-        claim,
-        target: live_port(app).and_then(slot_url),
-        standby: standby_port(app).and_then(slot_url),
-        port: live_port(app).unwrap_or(0),
-        health_check: app.config.health_check.clone(),
-        auth: app
-            .config
-            .auth
-            .is_active()
-            .then(|| Arc::new(app.config.auth.clone())),
-        compress: app.config.compress,
-        maintenance: app.maintenance,
-        error_pages: app.error_pages.clone(),
-        site: Arc::from(app.path.as_path()),
-        display_name: app.config.display_name.as_deref().map(Arc::from),
-        bots: app.config.bots.compiled(),
-        redirect_to,
-        activity: activity.entry(app.config.name.clone()).or_default().clone(),
+    let mut entry = |app: &AppInfo, claim: Claim, redirect_to: Option<AppRedirect>| {
+        let is_static = app.static_site.is_some();
+        AppRoute {
+            app: Arc::from(app.config.name.as_str()),
+            claim,
+            target: (!is_static)
+                .then(|| live_port(app).and_then(slot_url))
+                .flatten(),
+            standby: (!is_static)
+                .then(|| standby_port(app).and_then(slot_url))
+                .flatten(),
+            port: if is_static {
+                0
+            } else {
+                live_port(app).unwrap_or(0)
+            },
+            health_check: app.config.health_check.clone(),
+            auth: app
+                .config
+                .auth
+                .is_active()
+                .then(|| Arc::new(app.config.auth.clone())),
+            compress: app.config.compress,
+            maintenance: app.maintenance,
+            error_pages: app.error_pages.clone(),
+            site: Arc::from(app.path.as_path()),
+            display_name: app.config.display_name.as_deref().map(Arc::from),
+            bots: app.config.bots.compiled(),
+            redirect_to,
+            static_site: app.static_site.clone(),
+            activity: activity.entry(app.config.name.clone()).or_default().clone(),
+        }
     };
     let mut routes = AppRoutes::default();
     let mut claim = |host: String, app: &AppInfo, kind: Claim, redirect: Option<AppRedirect>| {
@@ -2195,6 +2277,43 @@ impl AppManager {
         }
     }
 
+    /// Stop an app that switched from dynamic to `[static]`, releasing its
+    /// previously allocated ports so nothing stays bound or tracked.
+    fn retire_transitioned_app(&self, app: AppInfo) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let name = app.config.name.clone();
+            manager.stopping.lock().insert(name.clone());
+            let stopping = manager.stopping.clone();
+            let stopping_name = name.clone();
+            let _stopping = scopeguard::guard((), move |_| {
+                stopping.lock().remove(&stopping_name);
+            });
+            let app = manager.with_recorded_pids(app);
+            for (slot, pid) in [("blue", app.blue.pid), ("green", app.green.pid)] {
+                if app.config.docker_image.is_none() && pid.is_none() {
+                    continue;
+                }
+                if let (Some(pid), Some(_)) = (pid, &app.config.docker_image) {
+                    manager.deployment_manager.mark_stopping(pid);
+                }
+                if let Err(e) = manager.deployment_manager.stop_instance(&app, slot).await {
+                    tracing::warn!(
+                        "Failed to stop {} slot {} after switch to [static]: {}",
+                        name,
+                        slot,
+                        e
+                    );
+                }
+            }
+            if app.config.docker_image.is_some() {
+                manager.deployment_manager.remove_app_network(&name).await;
+            }
+            manager.port_allocator.release(&name, "blue").await;
+            manager.port_allocator.release(&name, "green").await;
+        });
+    }
+
     /// Clean up after an app whose site directory is gone.
     ///
     /// Multi-tenant docker apps are stopped and their private network
@@ -2456,12 +2575,39 @@ impl AppManager {
         is_available: &(dyn Fn(&str) -> bool + Sync),
         pushed: bool,
     ) -> Option<AppTarget> {
+        match self
+            .resolve_app_or_static_via(host, is_available, pushed)
+            .await
+        {
+            Some(ResolvedApp::Proxy(target)) => Some(target),
+            Some(ResolvedApp::Static { .. }) | None => None,
+        }
+    }
+
+    /// Resolve a request for `host` to either a proxied backend (local app or
+    /// cluster push) or a local `[static]` site. Local static sites take
+    /// precedence over cluster-pushed routes, just like running apps do.
+    pub async fn resolve_app_or_static_via(
+        &self,
+        host: &str,
+        is_available: &(dyn Fn(&str) -> bool + Sync),
+        pushed: bool,
+    ) -> Option<ResolvedApp> {
         // A derived claim is the weakest there is; in multi_tenant mode it is
         // tenant input and yields to a route the cluster pushed — and an app
         // that yields is neither counted as active nor woken for the request.
         let mut route = self.serving_route(host, StaticRoute::None);
         if let Some(ref r) = route {
             r.activity.store(self.now_ms(), Ordering::Relaxed);
+            if let Some(ref site) = r.static_site {
+                return Some(ResolvedApp::Static {
+                    app: r.app.clone(),
+                    site: site.clone(),
+                    auth: r.auth.clone(),
+                    compress: r.compress,
+                    open: OpenRequest::new(r.activity.clone(), self.epoch),
+                });
+            }
             // Waking, the route already has a target: a wake starts the app
             // on its current slot, and the route points at that slot's port
             // as soon as the process has a PID — before it listens. Only the
@@ -2478,7 +2624,7 @@ impl AppManager {
         }
         if let Some(route) = route {
             if let Some(url) = &route.target {
-                return Some(AppTarget {
+                return Some(ResolvedApp::Proxy(AppTarget {
                     target: super::config::Target {
                         url: url.clone(),
                         weight: 100,
@@ -2491,7 +2637,7 @@ impl AppManager {
                     auth: route.auth.clone(),
                     compress: route.compress,
                     open: Some(OpenRequest::new(route.activity.clone(), self.epoch)),
-                });
+                }));
             }
         }
         // Then routes pushed from the cluster. **After** the proxy's own apps,
@@ -2502,9 +2648,8 @@ impl AppManager {
         if !pushed {
             return None;
         }
-        self.external_routes
-            .pick(host, is_available)
-            .map(|target| AppTarget {
+        self.external_routes.pick(host, is_available).map(|target| {
+            ResolvedApp::Proxy(AppTarget {
                 target,
                 // Another instance, if any, is found by asking the table
                 // again without the failed one (see the server's retry).
@@ -2516,6 +2661,7 @@ impl AppManager {
                 compress: None,
                 open: None,
             })
+        })
     }
 
     /// Whether a whole-domain static rule for `host` should step aside for
@@ -2593,13 +2739,14 @@ impl AppManager {
                 }
             }
         }
-        // `redirect_from` hosts answer without the app, so they keep their
-        // certificate whatever state it is in.
+        // Static sites and `redirect_from` hosts answer without a backend
+        // process, so they keep their certificate and have shadowing static
+        // rules pruned whatever state they are in.
         domains.extend(
             self.routes()
                 .hosts
                 .iter()
-                .filter(|(_, route)| route.redirect_to.is_some())
+                .filter(|(_, route)| route.static_site.is_some() || route.redirect_to.is_some())
                 .map(|(host, _)| host.clone()),
         );
         domains.extend(self.external_routes.domains());
@@ -2626,7 +2773,7 @@ impl AppManager {
     /// pushed route for the same host, as it does for routing.
     pub async fn auth_for_host(&self, host: &str) -> Option<Arc<AppAuth>> {
         if let Some(route) = self.serving_route(host, StaticRoute::None) {
-            if route.target.is_some() {
+            if route.target.is_some() || route.static_site.is_some() {
                 return route.auth.clone();
             }
         }
@@ -2738,19 +2885,24 @@ impl AppManager {
             }
         }
 
-        // Phase 2 — ports for the apps not in the map yet, again without the
-        // apps lock: allocation probes the OS and persists `ports.lock`.
-        let known: HashSet<String> = {
+        // Phase 2 — ports for dynamic apps not in the map yet (or transitioning
+        // from `[static]` to dynamic), again without the apps lock: allocation
+        // probes the OS and persists `ports.lock`. Static sites get no ports.
+        let needs_ports: HashSet<String> = {
             let apps = self.apps.lock().await;
             loaded
                 .iter()
-                .filter(|app| apps.contains_key(&app.config.name))
+                .filter(|app| !app.is_static())
+                .filter(|app| {
+                    apps.get(&app.config.name)
+                        .is_none_or(|existing| existing.is_static())
+                })
                 .map(|app| app.config.name.clone())
                 .collect()
         };
         for app_info in loaded
             .iter_mut()
-            .filter(|app| !known.contains(&app.config.name))
+            .filter(|app| needs_ports.contains(&app.config.name))
         {
             let (start, end) = self.port_range_for(&app_info.config);
             for slot in ["blue", "green"] {
@@ -2773,25 +2925,59 @@ impl AppManager {
 
         // Phase 3 — apply, under a lock held only for map updates.
         let mut apps_to_start: Vec<String> = Vec::new();
+        let mut apps_to_stop: Vec<AppInfo> = Vec::new();
         let removed: Vec<AppInfo> = {
             let mut apps = self.apps.lock().await;
             for mut app_info in loaded {
                 let name = app_info.config.name.clone();
                 if let Some(existing) = apps.get(&name) {
-                    // Preserve runtime state from existing entry
-                    app_info.blue.port = existing.blue.port;
-                    app_info.blue.pid = existing.blue.pid;
-                    app_info.blue.status = existing.blue.status.clone();
-                    app_info.blue.last_started = existing.blue.last_started.clone();
-                    app_info.green.port = existing.green.port;
-                    app_info.green.pid = existing.green.pid;
-                    app_info.green.status = existing.green.status.clone();
-                    app_info.green.last_started = existing.green.last_started.clone();
-                    app_info.current_slot = existing.current_slot.clone();
-                    tracing::debug!("Refreshed config for app: {}", name);
+                    match (existing.is_static(), app_info.is_static()) {
+                        (false, true) => {
+                            // Dynamic app became [static]: drop runtime state,
+                            // clear lifecycle flags, and stop its old process.
+                            tracing::info!(
+                                "App {} switched to [static]; stopping previous process(es)",
+                                name
+                            );
+                            self.asleep.lock().remove(&name);
+                            self.waking.lock().remove(&name);
+                            self.quarantined.lock().remove(&name);
+                            self.health_failures.lock().remove(&name);
+                            self.failure_count.lock().remove(&name);
+                            self.adopted_since.lock().remove(&name);
+                            apps_to_stop.push(existing.clone());
+                        }
+                        (true, false) => {
+                            // [static] site became dynamic: keep the freshly
+                            // allocated ports and schedule auto-start.
+                            tracing::info!("App {} switched from [static] to dynamic", name);
+                            if app_info.config.start_script.is_some()
+                                && !self.deployment_manager.is_deploying(&name)
+                            {
+                                apps_to_start.push(name.clone());
+                            }
+                        }
+                        (true, true) => {
+                            tracing::debug!("Refreshed config for static site: {}", name);
+                        }
+                        (false, false) => {
+                            // Preserve runtime state from existing entry
+                            app_info.blue.port = existing.blue.port;
+                            app_info.blue.pid = existing.blue.pid;
+                            app_info.blue.status = existing.blue.status.clone();
+                            app_info.blue.last_started = existing.blue.last_started.clone();
+                            app_info.green.port = existing.green.port;
+                            app_info.green.pid = existing.green.pid;
+                            app_info.green.status = existing.green.status.clone();
+                            app_info.green.last_started = existing.green.last_started.clone();
+                            app_info.current_slot = existing.current_slot.clone();
+                            tracing::debug!("Refreshed config for app: {}", name);
+                        }
+                    }
                 } else {
                     tracing::info!("Discovered new app: {}", name);
-                    if app_info.config.start_script.is_some()
+                    if !app_info.is_static()
+                        && app_info.config.start_script.is_some()
                         && !self.deployment_manager.is_deploying(&name)
                     {
                         apps_to_start.push(name.clone());
@@ -2810,6 +2996,9 @@ impl AppManager {
             self.publish_routes(&apps);
             removed
         };
+        for app in apps_to_stop {
+            self.retire_transitioned_app(app);
+        }
         for app in removed {
             tracing::info!("App {} no longer exists on disk", app.config.name);
             self.retire_removed_app(app);
@@ -3659,6 +3848,19 @@ impl AppManager {
     }
 
     pub async fn deploy(&self, app_name: &str, slot: &str) -> Result<(), anyhow::Error> {
+        if self
+            .apps
+            .lock()
+            .await
+            .get(app_name)
+            .is_some_and(AppInfo::is_static)
+        {
+            return Err(StaticSiteError(format!(
+                "{} is a static site served directly by the proxy (no process to deploy)",
+                app_name
+            ))
+            .into());
+        }
         tracing::info!("Starting deploy for {} to slot {}", app_name, slot);
 
         if !self.deployment_manager.mark_deploying(app_name) {
@@ -3718,6 +3920,13 @@ impl AppManager {
             .get(app_name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("App not found: {}", app_name))?;
+        if app.is_static() {
+            return Err(StaticSiteError(format!(
+                "{} is a static site served directly by the proxy (no process to deploy)",
+                app_name
+            ))
+            .into());
+        }
 
         let old_slot = app.current_slot.clone();
 
@@ -3954,6 +4163,13 @@ impl AppManager {
             let app = apps
                 .get(app_name)
                 .ok_or_else(|| anyhow::anyhow!("App not found: {}", app_name))?;
+            if app.is_static() {
+                return Err(StaticSiteError(format!(
+                    "{} is a static site served directly by the proxy (no process to restart)",
+                    app_name
+                ))
+                .into());
+            }
             // Deploy to the OTHER slot for zero-downtime restart:
             // new slot starts → health check → traffic switch → old slot stops
             if app.current_slot == "blue" {
@@ -3996,6 +4212,10 @@ impl AppManager {
             let app = apps
                 .get(app_name)
                 .ok_or_else(|| anyhow::anyhow!("App not found: {}", app_name))?;
+            if app.is_static() {
+                tracing::debug!("Skipping failover for {} — static site", app_name);
+                return Ok(());
+            }
             if app.current_slot == "blue" {
                 "green".to_string()
             } else {
@@ -4022,6 +4242,13 @@ impl AppManager {
                 .get(app_name)
                 .ok_or_else(|| anyhow::anyhow!("App not found: {}", app_name))?
                 .clone();
+            if app.is_static() {
+                return Err(StaticSiteError(format!(
+                    "{} is a static site served directly by the proxy (no process to stop)",
+                    app_name
+                ))
+                .into());
+            }
             let slot = app.current_slot.clone();
             (app, slot)
         };
@@ -4077,7 +4304,11 @@ impl AppManager {
 
         let apps: Vec<AppInfo> = {
             let apps_guard = self.apps.lock().await;
-            apps_guard.values().cloned().collect()
+            apps_guard
+                .values()
+                .filter(|app| !app.is_static())
+                .cloned()
+                .collect()
         };
         let mut stops = futures::stream::iter(apps.into_iter().map(|app| {
             let manager = self.clone();
@@ -4163,7 +4394,7 @@ impl AppManager {
                         (app.green.port, app.green.pid)
                     };
                     let health_path = app.config.health_check.as_deref().unwrap_or("/health");
-                    if port > 0 && pid.is_some() {
+                    if !app.is_static() && port > 0 && pid.is_some() {
                         Some((name.clone(), port, health_path.to_string(), pid))
                     } else {
                         None
@@ -4556,6 +4787,13 @@ impl AppManager {
                 let app = apps
                     .get(app_name)
                     .ok_or_else(|| anyhow::anyhow!("App not found: {}", app_name))?;
+                if app.is_static() {
+                    return Err(StaticSiteError(format!(
+                        "{} is a static site (always served, never sleeps)",
+                        app_name
+                    ))
+                    .into());
+                }
                 let pid = if app.current_slot == "blue" {
                     app.blue.pid
                 } else {
@@ -4599,7 +4837,8 @@ impl AppManager {
                     } else {
                         app.green.pid
                     };
-                    (timeout > 0 && pid.is_some()).then(|| (app.config.name.clone(), timeout))
+                    (!app.is_static() && timeout > 0 && pid.is_some())
+                        .then(|| (app.config.name.clone(), timeout))
                 })
                 .collect()
         };
@@ -4670,6 +4909,13 @@ impl AppManager {
             let app = apps
                 .get(app_name)
                 .ok_or_else(|| anyhow::anyhow!("App not found: {}", app_name))?;
+            if app.is_static() {
+                return Err(StaticSiteError(format!(
+                    "{} is a static site and does not sleep",
+                    app_name
+                ))
+                .into());
+            }
             app.blue.pid.is_some() || app.green.pid.is_some()
         };
         if app_name == "_admin" {
@@ -4696,6 +4942,9 @@ impl AppManager {
     pub async fn prune_soli_cache(&self) -> Vec<soli_cache::Removed> {
         let mut caches: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         for app in self.list_apps().await {
+            if app.is_static() {
+                continue;
+            }
             let Some(runtimes) = self.deployment_manager.soli_runtimes_dir(&app) else {
                 continue;
             };
@@ -5974,6 +6223,11 @@ typo_here = true
             cpus: Some(1.5),
             tasks_max: Some(256),
             env: [("STATE_DIR".to_string(), "/var/lib/app".to_string())].into(),
+            static_site: Some(crate::response::static_files::StaticSiteConfig {
+                root: "public".to_string(),
+                markdown: true,
+                layout: Some("layout.html".to_string()),
+            }),
         };
 
         let toml::Value::Table(table) = toml::Value::try_from(config).unwrap() else {
@@ -6222,6 +6476,7 @@ typo_here = true
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         }
     }
 
@@ -7959,5 +8214,266 @@ health_check = "/status"
         .collect();
         let names = affected_app_names(&sites_dir, &paths, "restart.txt");
         assert_eq!(names, HashSet::from(["c.example.com".to_string()]));
+    }
+
+    /// `[static]` manifests default `domain` to the folder name, clear
+    /// `health_check`, skip Soli/LuaOnBeans auto-detection, and reject
+    /// combining `[static]` with `start_script` or `docker_image`.
+    #[test]
+    fn static_site_manifest_validation_and_defaults() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "docs.example.com";
+        let path = site_with_app_infos(
+            &sites,
+            name,
+            "[static]\nroot = \"public\"\nmarkdown = true\n",
+        );
+        std::fs::create_dir_all(path.join("public")).unwrap();
+        std::fs::create_dir_all(path.join("app/models")).unwrap();
+        std::fs::write(path.join("luaonbeans.org"), "").unwrap();
+
+        let app = AppInfo::from_path(&path, true, false).unwrap();
+        assert!(app.is_static());
+        assert_eq!(app.config.domain, name);
+        assert!(
+            app.config.start_script.is_none(),
+            "no auto-detection for [static]"
+        );
+        assert!(app.config.health_check.is_none());
+        assert!(app.static_site.is_some());
+
+        let conflict = site_with_app_infos(
+            &sites,
+            "both.example.com",
+            "start_script = \"./run\"\n[static]\nroot = \"public\"\n",
+        );
+        std::fs::create_dir_all(conflict.join("public")).unwrap();
+        assert!(AppInfo::from_path(&conflict, false, false).is_err());
+
+        let docker_conflict = site_with_app_infos(
+            &sites,
+            "docker.example.com",
+            "docker_image = \"nginx\"\n[static]\nroot = \"public\"\n",
+        );
+        std::fs::create_dir_all(docker_conflict.join("public")).unwrap();
+        assert!(AppInfo::from_path(&docker_conflict, false, false).is_err());
+    }
+
+    /// Pitfalls 1 & 2: a `[static]` site has no `target`, yet `auth_for_host`
+    /// returns its `[auth]`, `resolve_app_or_static_via` returns
+    /// `ResolvedApp::Static` (never falling through to pushed routes), and
+    /// `all_routable_domains` includes its domains for ACME and rule pruning.
+    #[tokio::test]
+    async fn static_site_auth_routing_and_routable_domains() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let hash = crate::auth::hash_password("secret", 4);
+
+        let locked_dir = site_with_app_infos(
+            &sites,
+            "locked.example.com",
+            &format!(
+                "domains = [\"alt.example.com\"]\n\
+                 redirect_from = [\"old.example.com\"]\n\
+                 [static]\nroot = \"public\"\n\
+                 [auth.users]\nadmin = \"{hash}\"\n"
+            ),
+        );
+        std::fs::create_dir_all(locked_dir.join("public")).unwrap();
+
+        let open_dir =
+            site_with_app_infos(&sites, "open.example.com", "[static]\nroot = \"public\"\n");
+        std::fs::create_dir_all(open_dir.join("public")).unwrap();
+
+        let manager = test_manager(&temp_dir, &sites);
+        // Push cluster routes for the same hosts with different auth to verify
+        // local static sites win over cluster pushes (both open and locked).
+        let pushed = crate::app::external::parse_table(
+            &serde_json::json!({
+                "index": 1,
+                "routes": {
+                    "locked.example.com": [{ "url": "http://10.0.0.1:8080" }],
+                    "open.example.com": [{ "url": "http://10.0.0.2:8080" }]
+                },
+                "auth": {
+                    "open.example.com": { "users": { "other": hash } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(manager.external_routes.push(pushed));
+
+        manager.discover_apps_readonly().await.unwrap();
+
+        // No ports allocated.
+        let locked_app = manager.get_app("locked.example.com").await.unwrap();
+        assert_eq!(locked_app.blue.port, 0);
+        assert_eq!(locked_app.green.port, 0);
+
+        // auth_for_host enforces static site's auth and shields open static site
+        // from pushed route auth.
+        assert!(manager.auth_for_host("locked.example.com").await.is_some());
+        assert!(manager.auth_for_host("alt.example.com").await.is_some());
+        assert!(manager.auth_for_host("open.example.com").await.is_none());
+
+        // resolve_app_or_static_via returns Static; resolve_app_request_via returns None.
+        match manager
+            .resolve_app_or_static_via("locked.example.com", &|_| true, true)
+            .await
+        {
+            Some(ResolvedApp::Static { app, auth, .. }) => {
+                assert_eq!(&*app, "locked.example.com");
+                assert!(auth.is_some());
+            }
+            other => panic!("expected Static, got {other:?}"),
+        }
+        assert!(manager
+            .resolve_app_request_via("locked.example.com", &|_| true, true)
+            .await
+            .is_none());
+        assert!(manager
+            .resolve_app_request_via("open.example.com", &|_| true, true)
+            .await
+            .is_none());
+
+        // all_routable_domains covers domain, domains, and redirect_from.
+        let domains = manager.all_routable_domains().await;
+        for host in [
+            "locked.example.com",
+            "alt.example.com",
+            "old.example.com",
+            "open.example.com",
+        ] {
+            assert!(
+                domains.iter().any(|d| d == host),
+                "{host} missing in {domains:?}"
+            );
+        }
+    }
+
+    /// Pitfall 3: lifecycle actions reject `[static]` sites clearly, and
+    /// transitioning dynamic -> static stops the old process and drops its
+    /// ports; static -> dynamic allocates ports again.
+    #[tokio::test]
+    async fn static_site_lifecycle_and_transitions() {
+        let temp_dir = TempDir::new().unwrap();
+        let sites = temp_dir.path().join("sites");
+        let name = "flip.example.com";
+        let app_dir = site_with_app_infos(
+            &sites,
+            name,
+            &format!("name = \"{name}\"\n[static]\nroot = \"public\"\n"),
+        );
+        std::fs::create_dir_all(app_dir.join("public")).unwrap();
+
+        let manager = test_manager(&temp_dir, &sites);
+        manager.discover_apps_readonly().await.unwrap();
+
+        // All mutating lifecycle actions return StaticSiteError.
+        for err in [
+            manager.deploy(name, "blue").await.unwrap_err(),
+            manager.restart(name).await.unwrap_err(),
+            manager.rollback(name).await.unwrap_err(),
+            manager.stop(name).await.unwrap_err(),
+            manager.wake(name).await.unwrap_err(),
+            manager.put_to_sleep(name).await.unwrap_err(),
+        ] {
+            assert!(
+                err.is::<StaticSiteError>(),
+                "expected StaticSiteError, got {err:#}"
+            );
+        }
+        assert!(manager.failover(name).await.is_ok());
+
+        // Transition: static -> dynamic allocates blue/green ports.
+        std::fs::write(
+            app_dir.join("app.infos"),
+            format!("name = \"{name}\"\ndomain = \"{name}\"\nstart_script = \"sleep 60\"\ngraceful_timeout = 2\n"),
+        )
+        .unwrap();
+        manager.discover_apps_readonly().await.unwrap();
+        let dynamic = manager.get_app(name).await.unwrap();
+        assert!(!dynamic.is_static());
+        assert!(dynamic.blue.port > 0);
+        assert!(dynamic.green.port > 0);
+
+        // Start a real process via DeploymentManager so it is recorded in the
+        // spawn registry (terminate_native refuses to signal unrecorded PIDs).
+        let pid = manager
+            .deployment_manager
+            .start_instance(&dynamic, "blue")
+            .await
+            .expect("start sleep via deployment manager");
+        {
+            let mut apps = manager.apps.lock().await;
+            let entry = apps.get_mut(name).unwrap();
+            entry.blue.pid = Some(pid);
+            entry.blue.status = InstanceStatus::Running;
+            manager.publish_routes(&apps);
+        }
+        manager.asleep.lock().insert(name.to_string());
+        manager.quarantined.lock().insert(name.to_string());
+
+        // Transition: dynamic -> static drops PID/ports, clears flags, stops old process.
+        std::fs::write(
+            app_dir.join("app.infos"),
+            format!("name = \"{name}\"\n[static]\nroot = \"public\"\n"),
+        )
+        .unwrap();
+        manager.discover_apps_readonly().await.unwrap();
+        let back = manager.get_app(name).await.unwrap();
+        assert!(back.is_static());
+        assert_eq!(back.blue.port, 0);
+        assert_eq!(back.green.port, 0);
+        assert!(back.blue.pid.is_none());
+        assert!(back.green.pid.is_none());
+        assert!(!manager.is_asleep(name));
+        assert!(!manager.is_quarantined(name));
+
+        // Wait briefly for the background retirement task to terminate the old process.
+        let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+        let mut exited = false;
+        for _ in 0..50 {
+            match std::fs::read_to_string(&stat_path) {
+                Err(_) => {
+                    exited = true;
+                    break;
+                }
+                Ok(stat)
+                    if stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('Z')) =>
+                {
+                    exited = true;
+                    break;
+                }
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        assert!(
+            exited,
+            "old dynamic process (pid {pid}) was not stopped on switch to [static]"
+        );
+        // Wait for port release which runs right after stop_instance returns.
+        for _ in 0..20 {
+            if manager
+                .port_allocator
+                .get_port(name, "blue")
+                .await
+                .is_none()
+                && manager
+                    .port_allocator
+                    .get_port(name, "green")
+                    .await
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(manager.port_allocator.get_port(name, "blue").await, None);
+        assert_eq!(manager.port_allocator.get_port(name, "green").await, None);
     }
 }

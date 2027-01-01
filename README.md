@@ -1285,6 +1285,37 @@ Built on Tokio and Hyper with SO_REUSEPORT multi-listener architecture.
 | Proxy (default route → backend) | 228,196 req/s | 0.64 ms | 0.92 ms | 1.20 ms |
 | Admin API (GET /api/v1/status) | 508,049 req/s | 0.37 ms | 0.58 ms | 0.71 ms |
 
+### Static sites (`[static]`, `oha` on `rocky-build2`, 28 cores, `lto=thin`, `codegen-units=16`)
+
+| Workload | Concurrency | Throughput | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|---:|
+| `ok.txt` (2 B plain text, disk) | 32 | 162,925 req/s | 0.16 ms | — | 0.60 ms |
+| `ok.txt` (2 B plain text, disk) | 100 | 166,189 req/s | 0.57 ms | — | 1.33 ms |
+| `ok.txt` (2 B plain text, disk) | 200 | 166,401 req/s | 1.07 ms | — | 3.32 ms |
+| `ok.md` (2 B, cached RAM) | 32 | 297,914 req/s | 0.096 ms | — | 0.25 ms |
+| `ok.md` (2 B, cached RAM) | 100 | 293,495 req/s | 0.32 ms | — | 0.75 ms |
+| `ok.md` (2 B, cached RAM) | 200 | 295,141 req/s | 0.64 ms | — | 1.50 ms |
+| HTML 4 KiB | 1 | 41,379 req/s | 22 µs | 30 µs | 37 µs |
+| HTML 4 KiB | 32 | 157,213 req/s | 0.17 ms | 0.45 ms | 0.62 ms |
+| HTML 200 KiB | 1 | 14,966 req/s | 66 µs | 81 µs | 94 µs |
+| HTML 200 KiB | 32 | 35,609 req/s | 0.83 ms | 1.64 ms | 2.07 ms |
+| Markdown 150 KiB (cached) | 32 | 88,633 req/s | 0.33 ms | 0.61 ms | 0.80 ms |
+| Markdown 150 KiB (thrash, 200 files > 8 MiB) | 32 | 3,790 req/s | 9.99 ms | 11.51 ms | 12.07 ms |
+
+### Static memory footprint (`smaps_rollup`, 200 × 200 KiB `.html`, 200 × 150 KiB `.md` + `layout.html`)
+
+Baseline idle proxy: `PSS 20.1 MiB / Anon 5.9 MiB` before `[static]`, `25.5 MiB / 6.0 MiB` after.
+
+| Scenario | Idle (PSS / Anon) | 200 seq (ΔPSS / ΔAnon) | 800 @32 (ΔPSS / ΔAnon) | 12s idle (PSS / Anon) |
+|---|---:|---:|---:|---:|
+| HTML only (`markdown = false`) | 25.0 / 6.0 MiB | +0.8 / +0.7 MiB | +7.6 / +7.5 MiB | 32.0 / 13.0 MiB |
+| Markdown only (`soli-md-0..3`) | 25.0 / 6.0 MiB | +19.4 / +19.1 MiB | +25.1 / +24.8 MiB | 50.0 / 30.8 MiB |
+| Markdown cold only (800 @32) | 25.1 / 6.0 MiB | — | +23.1 / +22.9 MiB | 48.2 / 28.9 MiB |
+| Combined (HTML + MD) | 25.5 / 6.0 MiB | +0.5/+0.5 html, +19.0/+19.0 md | +25.3 / +25.3 MiB | 50.8 / 31.3 MiB |
+
+Before moving Markdown rendering onto `soli-md-0..3`, generic blocking-pool workers retained
+`PSS 83.0 MiB / Anon 64.1 MiB` (`+58.0 MiB` ΔAnon) across 51 threads and 15 glibc arenas.
+
 ### Micro-benchmarks (criterion)
 
 | Component | Operation | Time |
@@ -1542,6 +1573,7 @@ admin = "$2b$12$..."   # generate with: hash-password (cost 4..=13)
 | `docker_network` | string | `"soli-apps"` | Docker network the container joins (created automatically if missing). A plain network name only: `host` and `container:<id>` are refused in every mode, since the value goes straight to `--network`. Ignored in multi-tenant mode, where each app gets a private network. |
 | `compress` | bool | _unset_ | `false`: never compress this app's responses. `true`: compress them even with `[compression] enabled = false` — ignored in multi-tenant mode. Unset follows `[compression]`. See [Compression](#compression). |
 | `idle_timeout` | int (seconds) | `[apps].idle_timeout` from `config.toml`, itself `300` (`3600` under `--dev`) | Scale to zero: after this many seconds without a request (and with none still open) the proxy stops the app and starts it again on the next one, holding that request until the app is healthy. `0` means the app never sleeps. See [Scale to zero](#scale-to-zero). |
+| `[static]` | table | _none_ | Serve HTML, assets, and optional Markdown directly from disk without a process or port. See [Static sites](#static-sites). |
 | `[auth.users]` | table | _empty_ | `username = "bcrypt hash"` entries. When non-empty, every request to this app's domains must present matching HTTP Basic Auth credentials. Generate a hash with `hash-password`; only bcrypt hashes at cost 4 to 13 are accepted. |
 | `[auth] noauth` | list of strings | _empty_ | Paths served without credentials, for callers that cannot send a password (a payment webhook, a health probe). Exact path, or a prefix ending in `*` — the same syntax as the `@noauth:` route directive, and the same fail-closed rule: a path carrying percent-encoding or a `..` segment is never exempt. Skips forward-auth too. |
 | `[auth] forward` | string | _none_ | Auth service asked before every request to this app's domains, WebSocket upgrades included — the app equivalent of `@forward_auth:`. See [Forward authentication](#forward-authentication). With `[auth.users]` too, Basic Auth runs first and both must pass. In multi-tenant mode it must be covered by `[forward_auth] allowed_urls`. |
@@ -1555,6 +1587,55 @@ written (an empty or malformed hash, a bcrypt cost outside 4–13, a `noauth` pa
 not compare literally, a `forward` URL that is not `http(s)://` with a host, a `forward_headers`
 name the proxy manages or without `forward`) makes the app fail to load and be skipped, rather
 than come up unprotected.
+
+### Static sites
+
+A site can be served straight from disk by the proxy — no backend process, no port allocation, no
+health checks, no sleep/wake cycle:
+
+```toml
+# sites/docs.example.com/app.infos
+[static]
+root = "public"          # relative to the site directory (default: "public")
+markdown = true          # render .md files on demand (default: false)
+layout = "layout.html"   # optional HTML template relative to the site directory
+```
+
+- **Streaming & HTTP**: HTML, CSS, JS, images, and other static files are streamed in 64 KiB
+  chunks (never loaded whole into memory). Only `GET` and `HEAD` are accepted (`405` with
+  `Allow: GET, HEAD` otherwise; WebSocket upgrades also return `405`). Supports `ETag`,
+  `Last-Modified`, `304 Not Modified` (weak comparison on `If-None-Match` so compressed
+  responses revalidate cleanly), single-range `Range` / `If-Range` (`206` / `416`), directory
+  index lookup (`index.html`, then `index.md` when `markdown = true`), directory trailing-slash
+  redirects (`301`), and extensionless URLs (`/about` → `about.html`, then `about.md`).
+- **Markdown**: When `markdown = true`, `.md` / `.markdown` files are rendered on demand with
+  `pulldown-cmark` (tables, strikethrough, task lists, footnotes) off the async worker threads.
+  To keep memory bounded under concurrent traffic:
+  - Source files are capped at 1 MiB and rendered HTML at 4 MiB.
+  - At most 4 renders run concurrently across the proxy on a lazy dedicated 4-thread pool
+    (`soli-md-0..3`) with reusable scratch buffers to avoid glibc arena bloat.
+  - Rendered HTML is cached in a process-wide 8 MiB LRU cache (entries over 1 MiB bypass the
+    cache).
+  - Link and image URLs are restricted to relative paths and `http`, `https`, `mailto`, `tel`.
+    In [multi-tenant mode](#multi-tenant-mode-untrusted-apps), raw HTML blocks and inline HTML are
+    escaped as text.
+  - If `layout` is set, it must be a regular file of at most 64 KiB containing `{{content}}`.
+    `{{title}}` (from the first H1, else file name), `{{host}}`, and `{{app}}` are HTML-escaped
+    in a single pass.
+- **Security**: Paths are percent-decoded and checked before opening. NUL bytes, control
+  characters, encoded slashes/backslashes, `.`/`..`, hidden files or directories, `app.infos`,
+  and non-regular files (opened with `O_NONBLOCK` so FIFOs never block) are refused. Directory
+  redirects rebuild `Location` from validated segments with a single leading `/` (never
+  `//evil.com`). In single-tenant mode, symlinks are confined to `root` (and `layout` to the
+  site directory); in multi-tenant mode, only the operator's `sites/<domain>` symlink is
+  followed and every subsequent component uses `O_NOFOLLOW`.
+- **Proxy integration**: `[auth]` (Basic and forward), `domains`, `redirect_from`,
+  `maintenance.flag`, `error_pages/`, `[bots]`, compression, global Lua `on_response`, ACME
+  certificates, static-rule pruning, and per-app metrics all apply as for dynamic apps.
+  `[static]` cannot be combined with `start_script` or `docker_image`; `deploy`, `restart`,
+  `rollback`, `stop`, and `sleep` return HTTP `409` on the admin API. Switching a running app's
+  manifest to `[static]` stops its previous process and releases its ports; switching back
+  allocates ports and starts it.
 
 ### Several domains
 

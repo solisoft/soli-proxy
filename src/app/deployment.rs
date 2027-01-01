@@ -3290,6 +3290,7 @@ mod tests {
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         }
     }
 
@@ -3402,6 +3403,7 @@ mod tests {
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         }
     }
 
@@ -4369,6 +4371,7 @@ mod tests {
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let manager = DeploymentManager::new(false, None, None, tx);
@@ -4451,6 +4454,7 @@ mod tests {
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         };
         app.blue.port = port;
 
@@ -4554,6 +4558,7 @@ mod tests {
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         };
         app.blue.port = port;
         app

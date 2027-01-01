@@ -496,7 +496,7 @@ pub fn apply(
     if !status.is_client_error() && !status.is_server_error() {
         return Ok(resp);
     }
-    let replaceable = match super::tag(&resp).map(|t| t.owner) {
+    let replaceable = match super::tag(&resp).and_then(|t| t.owner) {
         None => true,
         Some(super::BodyOwner::Upstream) => config.error_pages.intercept_upstream_errors,
         Some(super::BodyOwner::Script | super::BodyOwner::Rendered) => false,

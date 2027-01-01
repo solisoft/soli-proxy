@@ -877,6 +877,12 @@ impl LoadBalancerState {
     }
 }
 
+/// Carries the owning app name on responses served directly by the proxy
+/// (such as `[static]` sites) so metrics and access logs attribute them
+/// without a backend port.
+#[derive(Clone)]
+struct ServedApp(Arc<str>);
+
 /// Resolve which managed app served a request, from the target URL's port.
 async fn app_name_for_target(
     app_manager: &Option<Arc<AppManager>>,
@@ -3378,8 +3384,12 @@ async fn handle_request_inner(
             // Record now with the request size; response bytes stream after
             // this point, so they are counted by the CountingBody wrapper as
             // frames flow to the client.
+            let mut response = response;
             metrics.record_request(req_bytes_in, 0, status, duration);
-            let app_name = app_name_for_target(&app_manager, &_target_url).await;
+            let app_name = match response.extensions_mut().remove::<ServedApp>() {
+                Some(served) => Some(served.0),
+                None => app_name_for_target(&app_manager, &_target_url).await,
+            };
             if let Some(ref name) = app_name {
                 metrics.record_app_request(name, req_bytes_in, 0, status, duration);
             }
@@ -3797,12 +3807,17 @@ fn lua_response_mods(
     changed.then_some(merged)
 }
 
-/// Apply merged `on_response` modifications to a backend response.
+/// Apply merged `on_response` modifications to a response.
 #[cfg(feature = "scripting")]
-fn apply_response_mods(
-    response: Response<Incoming>,
+fn apply_response_mods<B>(
+    response: Response<B>,
     merged: crate::scripting::ResponseMod,
-) -> Response<BoxBody> {
+    is_upstream: bool,
+) -> Response<BoxBody>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Sync + 'static,
+    B::Error: Into<BoxError>,
+{
     let (mut parts, body) = response.into_parts();
 
     if let Some(status) = merged.override_status {
@@ -3839,9 +3854,12 @@ fn apply_response_mods(
         return resp;
     }
 
-    let mut resp = Response::from_parts(parts, body.map_err(BoxError::from).boxed());
-    // A status the script turned into an error is still the backend's body.
-    crate::response::mark_upstream(&mut resp, None);
+    let mut resp = Response::from_parts(parts, body.map_err(Into::into).boxed());
+    // A status the script turned into an error is still the backend's body;
+    // static responses stay untagged so custom error pages still apply.
+    if is_upstream {
+        crate::response::mark_upstream(&mut resp, None);
+    }
     resp
 }
 
@@ -4068,62 +4086,88 @@ async fn handle_websocket_request(
                     .extensions()
                     .get::<crate::app::external::Hopped>()
                     .is_some();
-                if let Some(crate::app::AppTarget {
-                    target,
-                    auth,
-                    open,
-                    app,
-                    ..
-                }) = manager.resolve_app_request_via(h, &|_| true, !hopped).await
+                match manager
+                    .resolve_app_or_static_via(h, &|_| true, !hopped)
+                    .await
                 {
-                    // A pushed target may be another proxy: tell it this
-                    // upgrade already crossed one.
-                    if app.is_none() {
-                        req.headers_mut().insert(
-                            crate::app::external::HOP_HEADER,
-                            hyper::header::HeaderValue::from_static("1"),
-                        );
-                    }
-                    // Counted as a visitor, and as a WebSocket until the
-                    // tunnel closes.
-                    let client_ip = crate::edge::client_ip(req.extensions());
-                    ws_open = open.map(|o| {
-                        if let Some(ip) = client_ip {
-                            o.note_visitor(ip);
-                        }
-                        o.websocket(client_ip)
-                    });
-                    // Same gate as the HTTP path: an upgrade must not be a way
-                    // around the app's Basic Auth.
-                    if let Some(auth) = auth {
-                        if auth.requires_auth(&request_match_path(&req)) {
-                            if let Some(denied) = verify_basic_auth(&req, &auth.users).await {
+                    Some(crate::app::ResolvedApp::Static { auth, app, .. }) => {
+                        if let Some(auth) = auth {
+                            if auth.requires_auth(&request_match_path(&req)) {
+                                if let Some(denied) = verify_basic_auth(&req, &auth.users).await {
+                                    metrics.inc_errors();
+                                    return Ok(denied);
+                                }
+                            }
+                            if let Some(denied) =
+                                app_forward_auth(&auth, &mut req, &client, config).await
+                            {
                                 metrics.inc_errors();
                                 return Ok(denied);
                             }
                         }
-                        if let Some(denied) =
-                            app_forward_auth(&auth, &mut req, &client, config).await
-                        {
-                            metrics.inc_errors();
-                            return Ok(denied);
+                        let resp = crate::response::static_files::method_not_allowed();
+                        let elapsed = _start_time.elapsed();
+                        metrics.record_request(0, 0, resp.status().as_u16(), elapsed);
+                        metrics.record_app_request(&app, 0, 0, resp.status().as_u16(), elapsed);
+                        return Ok(resp);
+                    }
+                    Some(crate::app::ResolvedApp::Proxy(crate::app::AppTarget {
+                        target,
+                        auth,
+                        open,
+                        app,
+                        ..
+                    })) => {
+                        // A pushed target may be another proxy: tell it this
+                        // upgrade already crossed one.
+                        if app.is_none() {
+                            req.headers_mut().insert(
+                                crate::app::external::HOP_HEADER,
+                                hyper::header::HeaderValue::from_static("1"),
+                            );
+                        }
+                        // Counted as a visitor, and as a WebSocket until the
+                        // tunnel closes.
+                        let client_ip = crate::edge::client_ip(req.extensions());
+                        ws_open = open.map(|o| {
+                            if let Some(ip) = client_ip {
+                                o.note_visitor(ip);
+                            }
+                            o.websocket(client_ip)
+                        });
+                        // Same gate as the HTTP path: an upgrade must not be a way
+                        // around the app's Basic Auth.
+                        if let Some(auth) = auth {
+                            if auth.requires_auth(&request_match_path(&req)) {
+                                if let Some(denied) = verify_basic_auth(&req, &auth.users).await {
+                                    metrics.inc_errors();
+                                    return Ok(denied);
+                                }
+                            }
+                            if let Some(denied) =
+                                app_forward_auth(&auth, &mut req, &client, config).await
+                            {
+                                metrics.inc_errors();
+                                return Ok(denied);
+                            }
+                        }
+                        let path = req.uri().path();
+                        let query = req
+                            .uri()
+                            .query()
+                            .map(|q| format!("?{}", q))
+                            .unwrap_or_default();
+                        if target.url.as_str().ends_with('/') {
+                            format!("{}{}{}", target.url, strip_leading_slash(path), query)
+                        } else {
+                            format!("{}{}{}", target.url, path, query)
                         }
                     }
-                    let path = req.uri().path();
-                    let query = req
-                        .uri()
-                        .query()
-                        .map(|q| format!("?{}", q))
-                        .unwrap_or_default();
-                    if target.url.as_str().ends_with('/') {
-                        format!("{}{}{}", target.url, strip_leading_slash(path), query)
-                    } else {
-                        format!("{}{}{}", target.url, path, query)
+                    None => {
+                        metrics.inc_errors();
+                        let body = full(Bytes::from("Misdirected Request"));
+                        return Ok(Response::builder().status(421).body(body).unwrap());
                     }
-                } else {
-                    metrics.inc_errors();
-                    let body = full(Bytes::from("Misdirected Request"));
-                    return Ok(Response::builder().status(421).body(body).unwrap());
                 }
             } else {
                 metrics.inc_errors();
@@ -4963,7 +5007,7 @@ async fn handle_regular_request(
                             response.headers(),
                         ) {
                             return Ok((
-                                apply_response_mods(response, mods),
+                                apply_response_mods(response, mods, true),
                                 target_url,
                                 route_scripts,
                             ));
@@ -5218,34 +5262,37 @@ async fn handle_regular_request(
                     .extensions()
                     .get::<crate::app::external::Hopped>()
                     .is_some();
-                if let Some(crate::app::AppTarget {
-                    target,
-                    standby,
-                    app: served_app,
-                    auth,
-                    compress,
-                    open,
-                }) = manager
-                    .resolve_app_request_via(h, &available, !hopped)
+                if let Some(resolved) = manager
+                    .resolve_app_or_static_via(h, &available, !hopped)
                     .await
                 {
+                    let (auth, is_local_app) = match &resolved {
+                        crate::app::ResolvedApp::Proxy(t) => (t.auth.clone(), t.app.is_some()),
+                        crate::app::ResolvedApp::Static { auth, .. } => (auth.clone(), true),
+                    };
                     // Every attempt at a pushed target, retries included,
                     // carries the marker: the target may be another proxy.
-                    if served_app.is_none() {
+                    if !is_local_app {
                         req.headers_mut().insert(
                             crate::app::external::HOP_HEADER,
                             hyper::header::HeaderValue::from_static("1"),
                         );
                     }
-                    if let (Some(open), Some(ip)) =
-                        (&open, crate::edge::client_ip(req.extensions()))
-                    {
-                        open.note_visitor(ip);
+                    if let Some(ip) = crate::edge::client_ip(req.extensions()) {
+                        match &resolved {
+                            crate::app::ResolvedApp::Proxy(t) => {
+                                if let Some(open) = &t.open {
+                                    open.note_visitor(ip);
+                                }
+                            }
+                            crate::app::ResolvedApp::Static { open, .. } => open.note_visitor(ip),
+                        }
                     }
-                    // App domains are routed here, not through `config.rules`
-                    // (`sync_routes` prunes static rules for them), so a
-                    // route's `@auth` can never cover an app. `[auth]` in
-                    // app.infos is where an app declares its own.
+                    // App domains (dynamic and [static]) are routed here, not
+                    // through `config.rules` (`sync_routes` prunes static
+                    // rules for them), so `[auth]` is enforced before any
+                    // proxying or file serving.
+                    let authenticated = auth.is_some();
                     if let Some(auth) = auth {
                         if auth.requires_auth(&request_match_path(&req)) {
                             if let Some(denied) = verify_basic_auth(&req, &auth.users).await {
@@ -5263,6 +5310,52 @@ async fn handle_regular_request(
                             return Ok((denied, String::new(), vec![]));
                         }
                     }
+                    let (target, standby, served_app, compress, open) = match resolved {
+                        crate::app::ResolvedApp::Static {
+                            app: served_app,
+                            site,
+                            compress,
+                            open,
+                            ..
+                        } => {
+                            let target_url = format!("static://{served_app}");
+                            #[cfg(feature = "scripting")]
+                            let lua_resp_view: Option<LuaRequest> = match lua_engine {
+                                Some(ref engine) if engine.has_on_response() => {
+                                    Some(build_lua_request(&req))
+                                }
+                                _ => None,
+                            };
+                            let mut response =
+                                crate::response::static_files::serve(&req, site, h, authenticated)
+                                    .await;
+                            crate::response::mark_compress(&mut response, compress);
+                            #[cfg(feature = "scripting")]
+                            if let (Some(ref engine), Some(lua_req)) = (lua_engine, &lua_resp_view)
+                            {
+                                let status_code = response.status().as_u16();
+                                if let Some(mods) = lua_response_mods(
+                                    engine,
+                                    lua_req,
+                                    &[],
+                                    status_code,
+                                    response.headers(),
+                                ) {
+                                    response = apply_response_mods(response, mods, false);
+                                }
+                            }
+                            response.extensions_mut().insert(ServedApp(served_app));
+                            return Ok((hold_open(response, Some(open)), target_url, vec![]));
+                        }
+                        crate::app::ResolvedApp::Proxy(crate::app::AppTarget {
+                            target,
+                            standby,
+                            app,
+                            compress,
+                            open,
+                            ..
+                        }) => (target, standby, app, compress, open),
+                    };
                     let base_url = target.url.to_string();
                     let target_url = app_target_url(&target.url, req.uri());
 
@@ -5416,7 +5509,7 @@ async fn handle_regular_request(
                                     response.headers(),
                                 ) {
                                     return Ok((
-                                        hold_open(apply_response_mods(response, mods), open),
+                                        hold_open(apply_response_mods(response, mods, true), open),
                                         target_url,
                                         vec![],
                                     ));

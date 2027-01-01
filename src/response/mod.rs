@@ -11,6 +11,7 @@ pub mod bots;
 pub mod compress;
 pub mod error_pages;
 pub mod maintenance;
+pub mod static_files;
 
 use hyper::Response;
 
@@ -34,7 +35,7 @@ pub enum BodyOwner {
 /// compression override (`@compress:on|off`, `compress =` in `app.infos`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseTag {
-    pub owner: BodyOwner,
+    pub owner: Option<BodyOwner>,
     pub compress: Option<bool>,
 }
 
@@ -51,18 +52,34 @@ pub fn mark_upstream<B>(resp: &mut Response<B>, compress: Option<bool>) {
     let compress = compress.or_else(|| tag(resp).and_then(|t| t.compress));
     if compress.is_some() || resp.status().as_u16() >= 400 {
         resp.extensions_mut().insert(ResponseTag {
-            owner: BodyOwner::Upstream,
+            owner: Some(BodyOwner::Upstream),
             compress,
         });
     }
+}
+
+/// Record a compression override without claiming body ownership, so a
+/// proxy-generated error (such as a static 404) stays eligible for custom
+/// error pages.
+pub fn mark_compress<B>(resp: &mut Response<B>, compress: Option<bool>) {
+    let Some(compress) = compress else {
+        return;
+    };
+    let owner = tag(resp).and_then(|t| t.owner);
+    resp.extensions_mut().insert(ResponseTag {
+        owner,
+        compress: Some(compress),
+    });
 }
 
 /// Tag a response whose body a Lua hook (or the proxy's own page renderer)
 /// chose, so error pages never replace it.
 pub fn mark_owned<B>(resp: &mut Response<B>, owner: BodyOwner) {
     let compress = tag(resp).and_then(|t| t.compress);
-    resp.extensions_mut()
-        .insert(ResponseTag { owner, compress });
+    resp.extensions_mut().insert(ResponseTag {
+        owner: Some(owner),
+        compress,
+    });
 }
 
 /// The tag on `resp`, if any.
@@ -152,7 +169,7 @@ mod tests {
         let mut err = Response::new(());
         *err.status_mut() = hyper::StatusCode::NOT_FOUND;
         mark_upstream(&mut err, None);
-        assert_eq!(tag(&err).map(|t| t.owner), Some(BodyOwner::Upstream));
+        assert_eq!(tag(&err).and_then(|t| t.owner), Some(BodyOwner::Upstream));
 
         let mut off = Response::new(());
         mark_upstream(&mut off, Some(false));

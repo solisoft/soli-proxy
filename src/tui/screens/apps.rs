@@ -351,14 +351,18 @@ fn render_list(f: &mut Frame, area: Rect, view: &AppsView, anim: &mut Anim) {
                     st(color),
                 );
                 let mem = stats.and_then(|s| s.memory_bytes);
-                let text = match mem {
-                    Some(b) => {
-                        let v = anim.tween(&format!("apps.mem.{name}"), b as f64);
-                        theme::fmt_bytes(v as u64)
+                let (text, mem_color) = if l == Life::Static {
+                    ("static".into(), theme::CYAN)
+                } else {
+                    match mem {
+                        Some(b) => {
+                            let v = anim.tween(&format!("apps.mem.{name}"), b as f64);
+                            (theme::fmt_bytes(v as u64), theme::FG)
+                        }
+                        None => ("—".into(), theme::FG),
                     }
-                    None => "—".into(),
                 };
-                put(buf, area, c.mem, y, &text, st(theme::FG));
+                put(buf, area, c.mem, y, &text, st(mem_color));
             }
         }
 
@@ -470,6 +474,41 @@ fn render_detail(f: &mut Frame, area: Rect, app: &AppInfo, view: &AppsView, anim
     }
 
     // Row 3: the stepper while deploying, else the essentials.
+    if let Some(ref static_cfg) = app.config.static_site {
+        let mut parts = vec![format!("root {}", static_cfg.root)];
+        if static_cfg.markdown {
+            parts.push("markdown".to_string());
+        }
+        if let Some(ref layout) = static_cfg.layout {
+            parts.push(format!("layout {}", layout));
+        }
+        if let Some(s) = stats {
+            parts.push(format!("{} requests", theme::fmt_num(s.requests)));
+            if let Some(secs) = s.last_request_ms.and_then(since) {
+                parts.push(format!("last {} ago", theme::fmt_age(secs)));
+            }
+            if s.errors > 0 {
+                parts.push(format!("{} errors", theme::fmt_num(s.errors)));
+            }
+            if s.avg_response_time_ms > 0.0 {
+                parts.push(format!("{} avg", theme::fmt_ms(s.avg_response_time_ms)));
+            }
+            if s.visitors > 0 {
+                parts.push(format!("{} visitors (5 min)", s.visitors));
+            }
+        }
+        put(buf, area, 1, 3, &parts.join(" · "), muted);
+        put(
+            buf,
+            area,
+            1,
+            5,
+            "served directly from disk by the proxy (no process, no port)",
+            muted,
+        );
+        return;
+    }
+
     match deploy {
         Some(d) => {
             stepper(buf, area, 1, 3, d, anim, true);
@@ -695,6 +734,7 @@ fn headline(
             format!("{} serves the traffic", app.current_slot),
             theme::SUCCESS,
         ),
+        Life::Static => ("static site · served by the proxy".into(), theme::CYAN),
         Life::Erroring => (
             format!("{} serves, with 5xx", app.current_slot),
             theme::WARN,
@@ -898,6 +938,7 @@ mod render_tests {
             quarantined: false,
             maintenance: false,
             error_pages: None,
+            static_site: None,
         }
     }
 

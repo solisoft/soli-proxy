@@ -975,7 +975,7 @@ mod tests {
         assert_eq!(resp.status(), 503);
         assert_eq!(resp.headers()[header::RETRY_AFTER], "42");
         assert_eq!(
-            crate::response::tag(&resp).map(|t| t.owner),
+            crate::response::tag(&resp).and_then(|t| t.owner),
             Some(crate::response::BodyOwner::Rendered)
         );
         let body = resp.into_body().collect().await.unwrap().to_bytes();

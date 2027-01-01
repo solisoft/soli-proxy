@@ -917,6 +917,7 @@ fn bare_app(site: &Path, name: &str, start_script: &str, blue: u16, green: u16) 
         quarantined: false,
         maintenance: false,
         error_pages: None,
+        static_site: None,
     }
 }
 

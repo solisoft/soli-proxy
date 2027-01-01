@@ -882,6 +882,44 @@ mod tests {
     }
 
     #[test]
+    fn static_site_manifests_are_validated_by_check_sites() {
+        let sites = TempDir::new().unwrap();
+        site(
+            sites.path(),
+            "static-ok.example.com",
+            "[static]\nroot = \"public\"\nmarkdown = true\n",
+        );
+        std::fs::create_dir_all(sites.path().join("static-ok.example.com/public")).unwrap();
+        site(
+            sites.path(),
+            "static-missing-root.example.com",
+            "[static]\nroot = \"missing\"\n",
+        );
+        site(
+            sites.path(),
+            "static-conflict.example.com",
+            "start_script = \"./run\"\n[static]\nroot = \"public\"\n",
+        );
+        std::fs::create_dir_all(sites.path().join("static-conflict.example.com/public")).unwrap();
+
+        let report = sites_report(sites.path(), "");
+        assert!(!report
+            .problems
+            .iter()
+            .any(|p| p.file.contains("static-ok.example.com")));
+        for bad in ["static-missing-root", "static-conflict"] {
+            assert!(
+                report
+                    .problems
+                    .iter()
+                    .any(|p| p.file.contains(bad) && p.severity == Severity::Error),
+                "{bad}: {:#?}",
+                report.problems
+            );
+        }
+    }
+
+    #[test]
     fn multi_tenant_rules_apply_to_site_manifests() {
         let sites = TempDir::new().unwrap();
         // Native in multi-tenant mode: refused.

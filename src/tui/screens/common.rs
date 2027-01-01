@@ -24,6 +24,8 @@ pub enum Life {
     /// Running and answering some requests with 5xx.
     Erroring,
     Running,
+    /// Served straight from disk by the proxy (`[static]` in `app.infos`).
+    Static,
     Asleep,
     Stopped,
 }
@@ -46,6 +48,9 @@ pub fn life(
     let inst = live_instance(app);
     if closed {
         return Life::Maintenance;
+    }
+    if app.is_static() {
+        return Life::Static;
     }
     if waking {
         return Life::Waking;
@@ -85,6 +90,7 @@ impl Life {
             }
             Life::Erroring => ("●".into(), theme::WARN),
             Life::Running => ("●".into(), theme::SUCCESS),
+            Life::Static => ("◇".into(), theme::CYAN),
             Life::Asleep => ("◐".into(), theme::MAGENTA),
             Life::Stopped => ("○".into(), theme::MUTED),
         }
@@ -100,6 +106,7 @@ impl Life {
             Life::Starting => "starting",
             Life::Erroring => "5xx",
             Life::Running => "running",
+            Life::Static => "static",
             Life::Asleep => "asleep",
             Life::Stopped => "stopped",
         }

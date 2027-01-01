@@ -129,6 +129,9 @@ pub async fn post_app_deploy(state: &Arc<AdminState>, name: &str) -> Response<Bo
                 Err(e) if e.to_string().starts_with("Deployment already in progress") => {
                     error_response(409, &format!("Deployment failed: {:#}", e))
                 }
+                Err(e) if e.is::<crate::app::StaticSiteError>() => {
+                    error_response(409, &format!("{:#}", e))
+                }
                 Err(e) => error_response(500, &format!("Deployment failed: {:#}", e)),
             }
         }
@@ -143,6 +146,9 @@ pub async fn post_app_restart(state: &Arc<AdminState>, name: &str) -> Response<B
                 "message": "Restart started",
                 "app": name
             })),
+            Err(e) if e.is::<crate::app::StaticSiteError>() => {
+                error_response(409, &format!("{:#}", e))
+            }
             Err(e) => error_response(500, &format!("Restart failed: {}", e)),
         },
         None => error_response(501, "App management not configured"),
@@ -156,6 +162,9 @@ pub async fn post_app_rollback(state: &Arc<AdminState>, name: &str) -> Response<
                 "message": "Rollback started",
                 "app": name
             })),
+            Err(e) if e.is::<crate::app::StaticSiteError>() => {
+                error_response(409, &format!("{:#}", e))
+            }
             Err(e) => error_response(500, &format!("Rollback failed: {}", e)),
         },
         None => error_response(501, "App management not configured"),
@@ -184,6 +193,9 @@ pub async fn post_app_stop(state: &Arc<AdminState>, name: &str) -> Response<BoxB
                 "message": "App stopped",
                 "app": name
             })),
+            Err(e) if e.is::<crate::app::StaticSiteError>() => {
+                error_response(409, &format!("{:#}", e))
+            }
             Err(e) => error_response(500, &format!("Stop failed: {}", e)),
         },
         None => error_response(501, "App management not configured"),
